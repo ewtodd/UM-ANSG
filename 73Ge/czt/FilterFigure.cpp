@@ -530,6 +530,8 @@ const Int_t N_GAIN_LINE_BINS = (Int_t)(25.0 / BIN_KEV);
 const Double_t GAIN_LINE_HI_KEV = GAIN_LINE_LO_KEV + N_GAIN_LINE_BINS * BIN_KEV;
 // Where each line is fitted, a Gaussian on a linear continuum.
 const Double_t GAIN_FIT_LO_KEV = 545.0, GAIN_FIT_HI_KEV = 569.5;
+const Double_t GAUSSIAN_FWHM_PER_SIGMA =
+    2.0 * TMath::Sqrt(2.0 * TMath::Log(2.0));
 
 struct LineFit {
   Bool_t ok = kFALSE;
@@ -619,10 +621,13 @@ void DrawGainLineSharing() {
               << 100.0 * hists[k]->GetEntries() / total << "% of "
               << GAIN_LINE_LO_KEV << "-" << GAIN_LINE_HI_KEV << " keV), peak "
               << std::setprecision(3) << fit.mu << " +/- " << fit.mu_err
-              << " keV, sigma " << fit.sigma << " keV, peak/continuum "
-              << std::setprecision(1) << fit.peak_over_continuum
-              << (fit.ok ? "" : " [fit failed]") << std::defaultfloat
-              << std::setprecision(6) << std::endl;
+              << " keV, sigma " << fit.sigma << " keV (FWHM "
+              << GAUSSIAN_FWHM_PER_SIGMA * fit.sigma << " keV, "
+              << std::setprecision(2)
+              << 100.0 * GAUSSIAN_FWHM_PER_SIGMA * fit.sigma / fit.mu
+              << "% of the peak), peak/continuum " << std::setprecision(1)
+              << fit.peak_over_continuum << (fit.ok ? "" : " [fit failed]")
+              << std::defaultfloat << std::setprecision(6) << std::endl;
   }
   DrawSpectrumPair(single, "Single pixel", all, "All events",
                    "czt_gain_sharing_558", kFALSE);

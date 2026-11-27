@@ -137,7 +137,7 @@ void GainMatchingTable() {
       << std::endl;
   out << "% For the caption: Ge energies in keV, each at the midpoint of the "
          "gain and offset transfer models as the analysis quotes them; the "
-         "spreads are the rms about their mean of the three day 1 in-situ "
+         "spreads are the RMS about their mean of the three day 1 in-situ "
          "values and of all four runs. The fits' chi2/ndf move without a "
          "consistent trend between the stages, so they are printed by the "
          "macro for the text, not tabulated."
@@ -159,11 +159,11 @@ void GainMatchingTable() {
     out << " \\\\" << std::endl;
   }
   out << "\\midrule" << std::endl;
-  out << "Spread of the day~1 runs";
+  out << "RMS spread of the day~1 runs";
   for (Int_t s = 0; s < N_STAGES; s++)
     out << Form(" & %.0f~eV", SpreadEv(stages[s], N_INSITU));
   out << " \\\\" << std::endl;
-  out << "Spread of all runs";
+  out << "RMS spread of all runs";
   for (Int_t s = 0; s < N_STAGES; s++)
     out << Form(" & %.0f~eV", SpreadEv(stages[s], N_RUNS));
   out << " \\\\" << std::endl;
