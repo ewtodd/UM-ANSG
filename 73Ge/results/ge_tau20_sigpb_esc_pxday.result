@@ -1,6 +1,6 @@
 # Ge-73 gamma energy results   tag=tau20_sigpb_esc_pxday
-# method  ge_mu  fit_err  cal_err  bkg_err  chi2  gain_err  cal_off  sys_err  anchor_err  label
-insitu  68.764816  0.020476  0.006347  0.005557  1.281082  0.000000  0.000000  0.000000  0.005258  Cu_Shield_Signal_10%_(01/13)
-insitu  68.720322  0.031195  0.006439  0.004187  1.400948  0.000000  0.000000  0.000000  0.005367  Cd_Shield_Signal_10%_(01/13)
-insitu  68.728935  0.033222  0.018552  0.000437  1.604460  0.000000  0.000000  0.000000  0.018219  Cd_Shield_Signal_25%_(01/13)
-direct  68.770599  0.016597  0.006204  0.000000  3.212182  0.000000  0.005947  0.016907  0.000000  No_Shield_Signal_5%_(01/15)_[direct]
+# method  ge_mu  fit_err  cal_err  bkg_err  chi2  gain_err  cal_off  sys_err  anchor_err  cont_err  label
+insitu  68.763710  0.020498  0.006296  0.005573  1.323635  0.000000  0.000000  0.000000  0.005206  0.000000  Cu_Shield_Signal_10%_(01/13)
+insitu  68.719421  0.031227  0.006438  0.004322  1.380065  0.000000  0.000000  0.000000  0.005367  0.000000  Cd_Shield_Signal_10%_(01/13)
+insitu  68.727829  0.033248  0.018524  0.000322  1.688875  0.000000  0.000000  0.000000  0.018191  0.000000  Cd_Shield_Signal_25%_(01/13)
+direct  68.765419  0.016730  0.006204  0.000000  3.254795  0.000000  0.005947  0.019585  0.000000  0.002220  No_Shield_Signal_5%_(01/15)_[direct]
