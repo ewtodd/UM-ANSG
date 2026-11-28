@@ -144,9 +144,14 @@ void PrintAnchorFitStatus(const TString &peak_name, const TString &input_name,
             << std::setprecision(3) << fr.reduced_chi2;
   if (fr.peaks.size() == 2 && fr.peaks[1].gaus_amplitude > 0)
     std::cout << "  yield ratio " << std::setprecision(4)
-              << fr.peaks[0].gaus_amplitude / fr.peaks[1].gaus_amplitude
-              << "  tau/sigma " << std::setprecision(2)
-              << fr.peaks[1].low_exp_tail_ratio;
+              << fr.peaks[0].gaus_amplitude / fr.peaks[1].gaus_amplitude;
+  // Every peak's tail length, flagged when it sits on TAIL_RATIO_MAX.
+  for (size_t i = 0; i < fr.peaks.size(); i++) {
+    const Double_t tau_over_sigma = fr.peaks[i].low_exp_tail_ratio;
+    std::cout << "  peak " << i + 1 << " tau/sigma " << std::setprecision(2)
+              << tau_over_sigma
+              << (tau_over_sigma > 0.999 * TAIL_RATIO_MAX ? " AT BOUND" : "");
+  }
   std::cout << std::endl;
 }
 
