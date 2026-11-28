@@ -21,11 +21,13 @@
 // both.
 //
 // Usage: root -b -q 'Escape96Plots.cpp+'
+#include "FigureStyle.hpp"
 #include "InitUtils.hpp"
 #include "PlottingUtils.hpp"
 #include "ProjectPaths.hpp"
 #include "ReferenceLines.hpp"
 
+#include <TBox.h>
 #include <TCanvas.h>
 #include <TChain.h>
 #include <TH1D.h>
@@ -56,16 +58,19 @@ const Double_t SHOW_LO = 60.0, SHOW_HI = 97.5;
 // capture_sigma, the 01/15 capture line's).
 const Double_t CZT_SHOW_LO = 60.0, CZT_SHOW_HI = 80.0;
 const Double_t CZT_BIN_KEV = 0.05;
+// The dissertation's CZT figure as simulated: the layout of the figure of the
+// fits on the smeared run (CaptureEscapeFraction.cpp's DrawGeant4Fit, its
+// bins, data share and escape-series colours), without smearing or fits.
+const Double_t CZT_AS_SIMULATED_BIN_KEV = 0.25;
+const Double_t CZT_AS_SIMULATED_DATA_SHARE = 0.93;
 
 struct Run {
   const char *tag, *label;
 };
 
 const Int_t N_RUNS = 5;
-// The CZT runs the dissertation shows: captures in the crystal, and photons
-// from captures outside it (a Cd shield) onto its face.
+// The CZT run whose escape ratios the CZT fits take: captures in the crystal.
 const char *const IN_CRYSTAL_TAG = "czt96_surface";
-const char *const OUTSIDE_TAG = "czt96_beam";
 const Run RUNS[N_RUNS] = {{"cdte96_surface", "CdTe, captures near surface"},
                           {"cdte96_surface_noconv", "CdTe, no conversion"},
                           {"cdte96_beam", "CdTe, external beam"},
@@ -92,6 +97,9 @@ const char *const FAMILY_NAME[N_FAMILIES] = {"Cd K#alpha", "Cd K#beta",
                                              "Te K#alpha", "Te K#beta"};
 const Int_t FAMILY_COLOR[N_FAMILIES] = {kRed + 1, kOrange + 7, kBlue + 1,
                                         kAzure + 7};
+// The same families in the dissertation's CZT figures.
+const Int_t CZT_SERIES_COLOR[N_FAMILIES] = {kMagenta + 1, kAzure + 2,
+                                            kGreen + 2, kOrange + 7};
 const char *const GE_LABEL = "^{73}Ge 68.752 keV #gamma ray";
 
 struct Counted {
@@ -190,6 +198,8 @@ TH1D *Smear(TH1D *h, Double_t sigma, Double_t width_kev, const TString &name,
   return out;
 }
 
+const Int_t PLOT_HEIGHT_PX = 800;
+
 void MarkLines(Double_t y_lo, Double_t y_hi, TLegend *leg) {
   for (Int_t f = 0; f < N_FAMILIES; f++) {
     for (Int_t s = 0; s < N_SUB; s++) {
@@ -215,7 +225,98 @@ void MarkLines(Double_t y_lo, Double_t y_hi, TLegend *leg) {
   leg->AddEntry(ge, GE_LABEL, "l");
 }
 
-const Int_t PLOT_HEIGHT_PX = 800;
+// h's bins summed into bins of width_kev over [lo, hi].
+TH1D *Rebinned(TH1D *h, Double_t width_kev, Double_t lo, Double_t hi,
+               const TString &name) {
+  const Int_t n_out = (Int_t)((hi - lo) / width_kev + 0.5);
+  TH1D *out = new TH1D(name, "", n_out, lo, hi);
+  out->SetDirectory(nullptr);
+  for (Int_t b = 1; b <= h->GetNbinsX(); b++) {
+    const Double_t x = h->GetBinCenter(b);
+    if (x < lo || x >= hi)
+      continue;
+    out->AddBinContent(out->FindBin(x), h->GetBinContent(b));
+  }
+  return out;
+}
+
+// The in-crystal run as simulated, in the dissertation's CZT figure layout.
+// Each escape series' bins are filled in its colour under the spectrum; a
+// histogram of those bins alone would draw its empty bins along the foot of
+// the log frame. The Ge line is black, apart from every series' colour.
+void PlotCztAsSimulated(TH1D *spectrum, const TString &name) {
+  std::vector<TString> labels;
+  labels.push_back("Geant4, captures in the crystal");
+  for (Int_t f = 0; f < N_FAMILIES; f++)
+    labels.push_back(Form("%s escapes", FAMILY_NAME[f]));
+  labels.push_back(GE_LABEL);
+
+  TPad *plot = nullptr, *legend_pad = nullptr;
+  TCanvas *canvas = PlottingUtils::GetConfiguredCanvasWithSideLegend(
+      plot, legend_pad, (Int_t)PlottingUtils::LegendWidthPx(labels),
+      PLOT_HEIGHT_PX);
+  plot->cd();
+  const Double_t lo = spectrum->GetXaxis()->GetXmin();
+  const Double_t hi = spectrum->GetXaxis()->GetXmax();
+  TH1D *frame = new TH1D(name + "_frame", "", 100, lo, hi);
+  frame->SetDirectory(nullptr);
+  frame->SetStats(kFALSE);
+  PlottingUtils::ConfigureHistogram(
+      frame, kBlack,
+      Form(";Deposited Energy [keV];Counts / %.0f eV",
+           1000.0 * spectrum->GetBinWidth(1)));
+  frame->Draw("AXIS");
+  const std::vector<TString> y_labels = FigureStyle::ConfigureLogYAxis(
+      frame, plot, 0.5 * spectrum->GetMinimum(0), spectrum->GetMaximum(),
+      CZT_AS_SIMULATED_DATA_SHARE);
+
+  TBox *series_box[N_FAMILIES];
+  for (Int_t f = 0; f < N_FAMILIES; f++) {
+    series_box[f] = nullptr;
+    for (Int_t s = 0; s < N_SUB; s++) {
+      if (SUB[s].family != f)
+        continue;
+      // Both ends of a K-beta1' group, which may straddle a bin edge.
+      const Int_t bins[2] = {spectrum->FindBin(E_LINE - SUB[s].x_lo),
+                             spectrum->FindBin(E_LINE - SUB[s].x_hi)};
+      for (Int_t k = 0; k < 2; k++) {
+        if (k == 1 && bins[1] == bins[0])
+          continue;
+        TBox *box = new TBox(spectrum->GetXaxis()->GetBinLowEdge(bins[k]),
+                             frame->GetMinimum(),
+                             spectrum->GetXaxis()->GetBinUpEdge(bins[k]),
+                             spectrum->GetBinContent(bins[k]));
+        box->SetFillColor(CZT_SERIES_COLOR[f]);
+        box->SetFillStyle(1001);
+        box->SetLineColor(CZT_SERIES_COLOR[f]);
+        box->Draw();
+        if (!series_box[f])
+          series_box[f] = box;
+      }
+    }
+  }
+  spectrum->SetLineColor(kBlack);
+  spectrum->SetLineWidth(PlottingUtils::GetLineWidth());
+  spectrum->Draw("HIST SAME");
+  TLine *ge = new TLine(ReferenceLines::GE73_ENSDF, frame->GetMinimum(),
+                        ReferenceLines::GE73_ENSDF, frame->GetMaximum());
+  ge->SetLineColor(kBlack);
+  ge->SetLineStyle(2);
+  ge->SetLineWidth(PlottingUtils::GetLineWidth());
+  ge->Draw();
+
+  TLegend *leg =
+      PlottingUtils::AddSideLegend(plot, legend_pad, (Int_t)labels.size());
+  leg->AddEntry(spectrum, labels[0], "l");
+  for (Int_t f = 0; f < N_FAMILIES; f++)
+    if (series_box[f])
+      leg->AddEntry(series_box[f], labels[1 + f], "f");
+  leg->AddEntry(ge, labels[1 + N_FAMILIES], "l");
+
+  PlottingUtils::ScaleFigure(plot);
+  FigureStyle::FitTitleToLabels(plot, frame, y_labels);
+  PlottingUtils::SaveFigure(canvas, name, "", PlotSaveOptions::kLOG);
+}
 
 void PlotSpectrum(TH1D *h, const TString &title, const TString &label,
                   const TString &note, const TString &name,
@@ -295,6 +396,7 @@ void Escape96Plots() {
   std::vector<TH1D *> family_hists;
   std::vector<Int_t> shown;
   TH1D *in_crystal_smeared = nullptr;
+  TH1D *in_crystal_as_simulated = nullptr;
   const Double_t czt_sigma = ReadResultValue(
       project_root + "/results/escape_fractions.result", "capture_sigma");
   if (czt_sigma <= 0)
@@ -361,6 +463,10 @@ void Escape96Plots() {
       in_crystal_smeared =
           Smear(h, czt_sigma, CZT_BIN_KEV, "czt_in_crystal_smeared",
                 CZT_SHOW_LO, CZT_SHOW_HI);
+    if (TString(RUNS[r].tag) == IN_CRYSTAL_TAG)
+      in_crystal_as_simulated =
+          Rebinned(h, CZT_AS_SIMULATED_BIN_KEV, CZT_SHOW_LO, CZT_SHOW_HI,
+                   "czt_in_crystal_as_simulated");
     TH1D *smeared = Smear(h, SMEAR_SIGMA, 0.05, Form("smeared_%d", r));
     PlotSpectrum(smeared, ";Deposited energy [keV];Counts / 50 eV",
                  RUNS[r].label,
@@ -381,10 +487,8 @@ void Escape96Plots() {
                ";Escape family;Escape / full-energy counts [%]",
                "escape96_families");
 
-  // The dissertation's figures (plots/czt/figures): the in-crystal run whose
-  // ratios the CZT fits take (GainTransferFit.hpp's GEANT4_INSIDE_*), and
-  // the CZT runs' families, captures in the crystal against 95.902 keV
-  // photons from outside it (ESCAPES_OUTSIDE, the Cd shield's).
+  // The in-crystal run whose ratios the CZT fits take (GainTransferFit.hpp's
+  // GEANT4_INSIDE_*), smeared to the measured width (plots/czt/figures).
   InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
                                 project_root + "/plots/czt/figures",
                                 project_root + "/root_files");
@@ -395,23 +499,6 @@ void Escape96Plots() {
         "Geant4, captures in the crystal",
         Form("smeared, #sigma = %.0f eV", 1000.0 * czt_sigma),
         "czt_escape96_simulated", CZT_SHOW_LO, CZT_SHOW_HI);
-  std::vector<TH1D *> czt_hists;
-  std::vector<TString> czt_labels;
-  std::vector<Int_t> czt_colors;
-  for (size_t k = 0; k < shown.size(); k++) {
-    const TString tag = RUNS[shown[k]].tag;
-    if (tag == IN_CRYSTAL_TAG) {
-      czt_hists.push_back(family_hists[k]);
-      czt_labels.push_back("Captures in the crystal");
-      czt_colors.push_back(kBlue + 1);
-    } else if (tag == OUTSIDE_TAG) {
-      czt_hists.push_back(family_hists[k]);
-      czt_labels.push_back("95.902 keV photons from outside");
-      czt_colors.push_back(kAzure + 7);
-    }
-  }
-  if (!czt_hists.empty())
-    PlotFamilies(czt_hists, czt_labels, czt_colors,
-                 ";Escaping X Ray;Escape / Full-Energy Counts [%]",
-                 "czt_escape96_families");
+  if (in_crystal_as_simulated)
+    PlotCztAsSimulated(in_crystal_as_simulated, "czt_escape96_as_simulated");
 }
