@@ -175,7 +175,9 @@ const SourcePoint COLLAR2021_FEF[COLLAR2021_FEF_N] = {{0.45, 35.3, 3.5, 4.4},
 const Double_t COLLAR2021_INTERCEPT_ERR_KEV = 0.011;
 
 // The same paper, Sec. IV p.6: the gamma + recoil line in the OSURR data,
-// "68.811 +/- 0.001 keV".
+// "68.811 +/- 0.001 keV". Its calibration peaks were assigned "the same
+// nominal energies as in [51]" (Jones and Kraner 1975), so the line is on
+// Jones and Kraner's calibration scale.
 const Double_t COLLAR2021_GAMMA_PLUS_RECOIL_KEV = 68.811;
 const Double_t COLLAR2021_GAMMA_PLUS_RECOIL_ERR_KEV = 0.001;
 

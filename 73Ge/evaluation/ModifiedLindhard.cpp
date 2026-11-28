@@ -1252,7 +1252,7 @@ void ModifiedLindhard() {
   AddCollar2021IronFilter(data);
   AddCaptureLine(data, "Collar 2021 capture", kHPGe,
                  COLLAR2021_GAMMA_PLUS_RECOIL_KEV,
-                 COLLAR2021_GAMMA_PLUS_RECOIL_ERR_KEV, kFALSE, gamma);
+                 COLLAR2021_GAMMA_PLUS_RECOIL_ERR_KEV, kTRUE, gamma);
   AddBonhomme2022(data);
   AddCaptureLine(data, "Kavner 2024 capture", kHPGe,
                  KAVNER2024_GAMMA_PLUS_RECOIL_KEV,
