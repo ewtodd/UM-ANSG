@@ -108,6 +108,18 @@ const TString INJ_RUN_TAG = InjSetting("INJ_RUN_TAG", TString("closure"));
 // "halves" | "real" | "synthetic" | "synthetic_halves" | "background"
 // (direct only)
 const TString INJ_SOURCE = InjSetting("INJ_SOURCE", TString("halves"));
+// Method 2 only: fit every trial on a quadratic continuum, started at its
+// straight-line fit's minimum, as production's continuum systematic does; the
+// free-tail fit is then skipped.
+const Bool_t INJ_QUADRATIC = InjSetting("INJ_QUADRATIC", 0) != 0;
+// The escape fractions the trials are generated and fitted with:
+// "production" (ESCAPES_USED, measured on a quadratic continuum over the
+// direct fit's 62-78 keV); "linear_66_74", measured on a linear continuum over
+// 66-74.5 keV, production's before 2026-11-28; or "linear_62_78", a linear
+// continuum over 62-78 keV (CaptureEscapeFraction.cpp's linear check, Cd
+// K-beta 0.0171), the other series by Geant4's ratios as the measurement ties
+// them.
+const TString INJ_ESCAPES = InjSetting("INJ_ESCAPES", TString("production"));
 // Real-data trials of Method 1 can also run the rate subtraction, which was
 // Method 2 before the direct fit and no longer feeds the result.
 const Bool_t INJ_FIT_RATE_SUBTRACTION = kFALSE;
@@ -128,8 +140,40 @@ const Bool_t INJ_KEEP_TRIAL_PLOTS = kFALSE;
 
 namespace {
 
-const Double_t kInjEnergies[9] = {68.650, 68.700, 68.725, 68.750, 68.775,
-                                  68.800, 68.850, 66.5,   70.5};
+EscapeFractions EscapesFromCdKbeta(Double_t cd_kbeta) {
+  EscapeFractions fractions;
+  fractions.series[1] = cd_kbeta;
+  fractions.series[0] = cd_kbeta * GEANT4_INSIDE_CD_KA_OVER_CD_KB;
+  fractions.series[2] = fractions.series[0] * GEANT4_INSIDE_TE_KA_OVER_CD_KA;
+  fractions.series[3] = fractions.series[2] * GEANT4_INSIDE_TE_KB_OVER_TE_KA;
+  return fractions;
+}
+
+EscapeFractions TestbedEscapes() {
+  if (INJ_ESCAPES == "linear_66_74") {
+    EscapeFractions fractions;
+    fractions.series[0] = 0.05154;
+    fractions.series[1] = 0.01404;
+    fractions.series[2] = 0.00275;
+    fractions.series[3] = 0.00083;
+    return fractions;
+  }
+  if (INJ_ESCAPES == "linear_62_78")
+    return EscapesFromCdKbeta(0.0171);
+  if (INJ_ESCAPES != "production")
+    std::cerr << "INJ-WARNING: unknown INJ_ESCAPES " << INJ_ESCAPES
+              << "; production's fractions are used" << std::endl;
+  return ESCAPES_USED;
+}
+// Set from INJ_ESCAPES when the macro starts, not by a dynamic initializer.
+EscapeFractions TESTBED_ESCAPES;
+
+// The injection energies: 68.70-68.80 keV in 10 eV steps, the range the Ge
+// line's energy can be expected in, for both methods.
+const Int_t N_INJ_ENERGIES = 11;
+const Double_t kInjEnergies[N_INJ_ENERGIES] = {68.700, 68.710, 68.720, 68.730,
+                                               68.740, 68.750, 68.760, 68.770,
+                                               68.780, 68.790, 68.800};
 
 struct InjPair {
   TString tag;   // state-file and result key, e.g. CuShield10
@@ -147,15 +191,15 @@ std::vector<InjPair> MakePairs() {
   pairs.push_back({"CuShield10", "Cu 10% (01/13)",
                    Constants::CUSHIELDBACKGROUND_10PERCENT_20260113,
                    Constants::CUSHIELDSIGNAL_10PERCENT_20260113,
-                   Constants::POSTREACTOR_AM241_20260113, &ESCAPES_USED});
+                   Constants::POSTREACTOR_AM241_20260113, &TESTBED_ESCAPES});
   pairs.push_back({"CdShield10", "Cd 10% (01/13)",
                    Constants::CDSHIELDBACKGROUND_10PERCENT_20260113,
                    Constants::CDSHIELDSIGNAL_10PERCENT_20260113,
-                   Constants::POSTREACTOR_AM241_20260113, &ESCAPES_USED});
+                   Constants::POSTREACTOR_AM241_20260113, &TESTBED_ESCAPES});
   pairs.push_back({"CdShield25", "Cd 25% (01/13)",
                    Constants::CDSHIELDBACKGROUND_25PERCENT_20260113,
                    Constants::CDSHIELDSIGNAL_25PERCENT_20260113,
-                   Constants::POSTREACTOR_AM241_20260113, &ESCAPES_USED});
+                   Constants::POSTREACTOR_AM241_20260113, &TESTBED_ESCAPES});
   return pairs;
 }
 
@@ -1107,7 +1151,7 @@ InjPair MakeDirectRun() {
                  Constants::NOSHIELDBACKGROUND_5PERCENT_20260115,
                  Constants::NOSHIELDSIGNAL_5PERCENT_20260115,
                  Constants::POSTREACTOR_AM241_20260115,
-                 &ESCAPES_USED};
+                 &TESTBED_ESCAPES};
   return run;
 }
 const TString DIRECT_DATE_LABEL = "20260115";
@@ -1163,6 +1207,14 @@ void FitDirectTrial(const std::vector<Double_t> &events, Double_t bin_kev,
                          kTRUE, nullptr, label, "Direct_" + label);
   if (!held.valid)
     return;
+  if (INJ_QUADRATIC) {
+    const FitResult seed =
+        QuadraticSeedFromLine(held, DIRECT_WINDOW_LO, DIRECT_WINDOW_HI);
+    held = FitDirectGeOnce(events, bin_kev, shape, escape_mus, escape_yields,
+                           kTRUE, &seed, label,
+                           "Direct_" + label + "_quadratic", kTRUE);
+    return;
+  }
   free_tail =
       FitDirectGeOnce(events, bin_kev, shape, escape_mus, escape_yields, kFALSE,
                       &held, label, "Direct_" + label + "_free_tail");
@@ -1326,12 +1378,18 @@ void RunDirectTestbed(const TString &source, Int_t energy_index, Int_t n_trials,
     }
     n_inj_expected = ref.ge.area * t_bkg / t_sig;
   }
+  std::cout << "INJ-ESCAPES " << INJ_ESCAPES << ": Cd K-alpha, Cd K-beta, Te "
+            << "K-alpha, Te K-beta " << std::fixed << std::setprecision(5)
+            << TESTBED_ESCAPES.series[0] << ", " << TESTBED_ESCAPES.series[1]
+            << ", " << TESTBED_ESCAPES.series[2] << ", "
+            << TESTBED_ESCAPES.series[3]
+            << (INJ_QUADRATIC ? "; quadratic continuum" : "") << std::endl;
   std::cout << "INJ-DIRECT " << run.label << " source " << source << " t_bkg "
             << std::fixed << std::setprecision(1) << t_bkg << " t_sig " << t_sig
             << " n_inj_expected " << n_inj_expected << " comb bin "
             << std::setprecision(5) << bin_kev << std::endl;
 
-  for (Int_t ei = 0; ei < 9; ei++) {
+  for (Int_t ei = 0; ei < N_INJ_ENERGIES; ei++) {
     if (energy_index >= 0 && ei != energy_index)
       continue;
     const Double_t e_inj = kInjEnergies[ei];
@@ -1395,6 +1453,7 @@ void RunDirectTestbed(const TString &source, Int_t energy_index, Int_t n_trials,
 } // namespace
 
 void InjectionTest() {
+  TESTBED_ESCAPES = TestbedEscapes();
   const TString &source = INJ_SOURCE;
   const Int_t pair_index = INJ_PAIR_INDEX;
   const Int_t energy_index = INJ_ENERGY_INDEX;
@@ -1550,7 +1609,7 @@ void InjectionTest() {
         std::cout << "INJ-BACKGROUND " << pair.label << " b" << bi << ": "
                   << setup.bkg_pool.size() << " synthetic events" << std::endl;
       }
-      for (Int_t ei = 0; ei < 9; ei++) {
+      for (Int_t ei = 0; ei < N_INJ_ENERGIES; ei++) {
         if (energy_index >= 0 && ei != energy_index)
           continue;
         Double_t e_inj = kInjEnergies[ei];
