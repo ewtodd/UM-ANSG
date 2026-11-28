@@ -15,10 +15,13 @@
 // every run's escape fractions moved up and down by their measured uncertainty
 // (two more result sets), half the difference charged, correlated between all
 // runs since every run takes the same measured fractions. The correction itself
-// (from a result set without the escapes) is printed, not charged. On top comes
-// the published budget's outlier removal, in quadrature: the largest shift of
-// the BLUE without its highest run, its lowest, or both. Method 1 alone and the
-// uncorrelated weighted mean are printed for comparison.
+// (from a result set without the escapes) is printed, not charged. The quoted
+// uncertainty is the BLUE's, scaled by sqrt(chi2/ndf) when the runs scatter
+// more than their errors allow. The published budget's outlier removal (the
+// BLUE without its highest run, its lowest, or both) is printed as a check,
+// not charged: each shift beside what statistics alone give it, which the
+// BLUE's error already holds. Method 1 alone and the uncorrelated weighted
+// mean are printed for comparison.
 //
 // The calibration term is reported as offset (+) multiplicative. Offset is the
 // calibration error at its best-constrained energy (cal_off, the intercept
@@ -31,6 +34,7 @@
 #include "InitUtils.hpp"
 #include <RtypesCore.h>
 #include <TString.h>
+#include <TSystem.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -248,6 +252,22 @@ struct Combination {
   Bool_t valid = kFALSE;
 };
 
+// The 01/13 rows share the Am reference calibration; the 01/15 row
+// calibrates itself.
+Bool_t InAmReferenceGroup(const Row &r) { return r.label.Contains("(01/13)"); }
+
+// The Am reference's part of a row's calibration error, shared by the 01/13
+// rows: sqrt(cal^2 - gain^2 - anchor^2).
+Double_t AmReferencePart(const Row &r, Bool_t warn) {
+  Double_t ref2 = r.cal_err * r.cal_err - r.gain_err * r.gain_err -
+                  r.anchor_err * r.anchor_err;
+  if (warn && ref2 < -1e-8)
+    std::cerr << "WARNING: " << r.label << ": gain and anchor errors exceed "
+              << "cal_err by " << std::sqrt(-ref2) * 1000.0 << " eV"
+              << std::endl;
+  return (ref2 > 0) ? std::sqrt(ref2) : 0.0;
+}
+
 Combination Combine(const std::vector<Row> &rows, Int_t mode,
                     const std::set<TString> &kept_insitu) {
   // Error sources per run: fit (independent, diagonal), gain transfer (all
@@ -278,15 +298,10 @@ Combination Combine(const std::vector<Row> &rows, Int_t mode,
     } else {
       continue;
     }
-    Bool_t am_ref_group = r.label.Contains("(01/13)");
+    Bool_t am_ref_group = InAmReferenceGroup(r);
     Double_t g = r.gain_err;
     Double_t a = r.anchor_err;
-    Double_t ref2 = r.cal_err * r.cal_err - g * g - a * a;
-    if (ref2 < -1e-8)
-      std::cerr << "WARNING: " << r.label << ": gain and anchor errors exceed "
-                << "cal_err by " << std::sqrt(-ref2) * 1000.0 << " eV"
-                << std::endl;
-    Double_t ref = (ref2 > 0) ? std::sqrt(ref2) : 0.0;
+    Double_t ref = AmReferencePart(r, kTRUE);
     Double_t o = std::min(r.cal_off, ref);
     Double_t l = std::sqrt(std::max(0.0, ref * ref - o * o));
     mu.push_back(r.mu);
@@ -413,11 +428,15 @@ Bool_t UsedInBoth(const Row &r, const std::set<TString> &kept) {
   return r.method == "insitu" && kept.find(r.label) != kept.end();
 }
 
-// The published budget's robustness term: the both-methods BLUE recomputed
-// without its highest run, without its lowest, and without both; the largest
-// shift from the full combination is the nuisance.
-Double_t OutlierNuisance(const std::vector<Row> &rows,
-                         const std::set<TString> &kept, Double_t central) {
+// The published budget's robustness check, printed and not charged: the
+// both-methods BLUE recomputed without its highest run, without its lowest,
+// and without both, and the largest shift from the full combination. Beside
+// each shift, the scatter statistics alone give it: a BLUE is the efficient
+// estimate, so the subset's mean minus the full one has variance
+// var(subset) - var(full), already part of the full BLUE's error.
+Double_t LargestOutlierShift(const std::vector<Row> &rows,
+                             const std::set<TString> &kept, Double_t central,
+                             Double_t central_err) {
   Int_t i_hi = -1, i_lo = -1;
   for (size_t i = 0; i < rows.size(); i++) {
     if (!UsedInBoth(rows[i], kept))
@@ -444,13 +463,16 @@ Double_t OutlierNuisance(const std::vector<Row> &rows,
     if (!c.valid)
       continue;
     Double_t delta = c.mean - central;
+    Double_t expected =
+        std::sqrt(std::max(0.0, c.err * c.err - central_err * central_err));
     TString dropped = (k == 0)   ? rows[i_hi].label
                       : (k == 1) ? rows[i_lo].label
                                  : rows[i_hi].label + ", " + rows[i_lo].label;
     std::cout << "  " << names[k] << " (" << dropped << ") = " << std::fixed
               << std::setprecision(5) << c.mean
               << "   delta = " << std::setprecision(1) << delta * 1000.0
-              << " eV" << std::endl;
+              << " eV, statistics alone +/- " << expected * 1000.0 << " eV"
+              << std::endl;
     worst = std::max(worst, std::fabs(delta));
   }
   return worst;
@@ -478,6 +500,180 @@ Double_t UncorrelatedMean(const std::vector<Row> &rows,
   return (sw > 0) ? swx / sw : 0;
 }
 
+// ------------------------------------------------- the covariance tables
+
+// Production's result set: only its combination writes the dissertation's
+// tables.
+const char *const PRODUCTION_TAG = "tau20_sigpb_esc_pxday";
+const TString COVARIANCE_TABLE_DIR =
+    TString(gSystem->HomeDirectory()) +
+    "/Dissertation/chapters/chapter_ge_recoils/figures/";
+
+// A run's name in the dissertation's tables, as GainMatchingTable.cpp names
+// it.
+TString RunDisplayName(const TString &label) {
+  if (label.Contains("Cu_Shield_Signal_10%"))
+    return "Cu shield, 10\\%, day~1";
+  if (label.Contains("Cd_Shield_Signal_10%"))
+    return "Cd shield, 10\\%, day~1";
+  if (label.Contains("Cd_Shield_Signal_25%"))
+    return "Cd shield, 25\\%, day~1";
+  if (label.Contains("No_Shield_Signal_5%"))
+    return "No shield, 5\\%, day~2";
+  return label;
+}
+
+// An uncertainty in eV for a table cell, "---" where the run has none; a
+// correlated shift keeps its sign, which sets its correlations' signs.
+TString EvCell(Double_t kev, Bool_t keep_sign) {
+  if (kev == 0)
+    return "---";
+  return Form(keep_sign ? "$%+.1f$" : "%.1f", kev * 1000.0);
+}
+
+void EchoFile(const TString &path) {
+  std::cout << "Wrote " << path << std::endl;
+  std::ifstream written(path.Data());
+  std::string line;
+  while (std::getline(written, line))
+    std::cout << line << std::endl;
+}
+
+// The BLUE's covariance, V_ij = delta_ij D_i^2 + sum_k c_k,i c_k,j, as two
+// tables: each run's components (the uncorrelated ones whose quadrature sum
+// is D_i, and the signed shifts c_k of the fully correlated ones), and each
+// run's total uncertainty sqrt(V_ii), the correlation matrix and the weights.
+void WriteCovarianceTables(const std::vector<Row> &rows,
+                           const std::set<TString> &kept,
+                           const Combination &both) {
+  std::vector<Row> used;
+  for (size_t i = 0; i < rows.size(); i++)
+    if (UsedInBoth(rows[i], kept))
+      used.push_back(rows[i]);
+  if ((Int_t)used.size() != both.n) {
+    std::cerr << "ERROR: " << used.size() << " rows against " << both.n
+              << " combined runs; no covariance tables" << std::endl;
+    return;
+  }
+  for (Int_t i = 0; i < both.n; i++)
+    if (used[i].label != both.labels[i]) {
+      std::cerr << "ERROR: row " << used[i].label << " against combined run "
+                << both.labels[i] << "; no covariance tables" << std::endl;
+      return;
+    }
+  Bool_t has_gain_transfer = kFALSE;
+  for (Int_t i = 0; i < both.n; i++)
+    if (InAmReferenceGroup(used[i]) && used[i].gain_err != 0)
+      has_gain_transfer = kTRUE;
+
+  const TString components_path =
+      COVARIANCE_TABLE_DIR + "czt_blue_components_table.tex";
+  std::ofstream out(components_path.Data());
+  if (!out) {
+    std::cerr << "ERROR: cannot write " << components_path << std::endl;
+    return;
+  }
+  out << "% Written by UM-ANSG 73Ge/czt/CombineGeResult.cpp; edit that, not "
+         "this file."
+      << std::endl;
+  out << "% For the caption: each run's uncertainty components in eV. The "
+         "uncorrelated ones (the fit; the run's own calibration, the signal "
+         "run's Pb anchor on day 1 and the whole calibration on day 2; the day "
+         "2 tail and continuum models) add in quadrature to the covariance "
+         "diagonal. Each correlated one is a signed shift c_i, fully "
+         "correlated between the runs, adding c_i c_j to every element: the Am "
+         "reference calibration the day 1 runs share, half the difference of "
+         "the two transfer models, and half the difference of the escape "
+         "fractions moved up and down."
+      << std::endl;
+  const Int_t n_correlated = has_gain_transfer ? 4 : 3;
+  out << "\\small" << std::endl;
+  out << "\\setlength{\\tabcolsep}{4pt}" << std::endl;
+  out << "\\begin{tabular}{@{}lcccc" << (has_gain_transfer ? "cccc" : "ccc")
+      << "@{}}" << std::endl;
+  out << "\\toprule" << std::endl;
+  out << " & \\multicolumn{4}{c}{Uncorrelated [eV]} & \\multicolumn{"
+      << n_correlated << "}{c}{Correlated [eV]} \\\\" << std::endl;
+  out << "\\cmidrule(lr){2-5}\\cmidrule(lr){6-" << 5 + n_correlated << "}"
+      << std::endl;
+  out << "Run & Fit & Calibration & Tail & Continuum & Am reference"
+      << (has_gain_transfer ? " & Gain transfer" : "")
+      << " & Transfer model & Escape fractions \\\\" << std::endl;
+  out << "\\midrule" << std::endl;
+  for (Int_t i = 0; i < both.n; i++) {
+    const Row &r = used[i];
+    const Bool_t am_ref_group = InAmReferenceGroup(r);
+    const Double_t own_calibration = am_ref_group ? r.anchor_err : r.cal_err;
+    const Double_t am_reference =
+        am_ref_group ? AmReferencePart(r, kFALSE) : 0.0;
+    out << RunDisplayName(r.label) << " & " << EvCell(r.fit_err, kFALSE)
+        << " & " << EvCell(own_calibration, kFALSE) << " & "
+        << EvCell(r.sys_err, kFALSE) << " & " << EvCell(r.cont_err, kFALSE)
+        << " & " << EvCell(am_reference, kTRUE);
+    if (has_gain_transfer)
+      out << " & " << EvCell(am_ref_group ? r.gain_err : 0.0, kTRUE);
+    out << " & " << EvCell(r.model_shift, kTRUE) << " & "
+        << EvCell(r.escape_shift, kTRUE) << " \\\\" << std::endl;
+  }
+  out << "\\bottomrule" << std::endl;
+  out << "\\end{tabular}" << std::endl;
+  out.close();
+  EchoFile(components_path);
+
+  const TString correlation_path =
+      COVARIANCE_TABLE_DIR + "czt_blue_correlation_table.tex";
+  std::ofstream table(correlation_path.Data());
+  if (!table) {
+    std::cerr << "ERROR: cannot write " << correlation_path << std::endl;
+    return;
+  }
+  table << "% Written by UM-ANSG 73Ge/czt/CombineGeResult.cpp; edit that, not "
+           "this file."
+        << std::endl;
+  table << Form("%% For the caption: each run's total uncertainty sigma_i, "
+                "the square root of the covariance diagonal; the correlation "
+                "coefficients V_ij / (sigma_i sigma_j); and the BLUE weights. "
+                "The combination's chi2/ndf is %.2f, so its error is not "
+                "scaled.",
+                both.chi2ndf)
+        << std::endl;
+  table << "\\small" << std::endl;
+  table << "\\setlength{\\tabcolsep}{4pt}" << std::endl;
+  table << "\\begin{tabular}{@{}lc";
+  for (Int_t j = 0; j < both.n; j++)
+    table << "c";
+  table << "c@{}}" << std::endl;
+  table << "\\toprule" << std::endl;
+  table << " & & \\multicolumn{" << both.n << "}{c}{Correlation} & \\\\"
+        << std::endl;
+  table << "\\cmidrule(lr){3-" << 2 + both.n << "}" << std::endl;
+  table << "Run & $\\sigma_i$ [eV]";
+  for (Int_t j = 0; j < both.n; j++)
+    table << " & (" << j + 1 << ")";
+  table << " & Weight \\\\" << std::endl;
+  table << "\\midrule" << std::endl;
+  for (Int_t i = 0; i < both.n; i++) {
+    table << "(" << i + 1 << ") " << RunDisplayName(both.labels[i])
+          << Form(" & %.1f", both.total_errs[i] * 1000.0);
+    for (Int_t j = 0; j < both.n; j++) {
+      if (i == j) {
+        table << " & 1";
+        continue;
+      }
+      Double_t covariance = 0;
+      for (size_t k = 0; k < both.blocks.size(); k++)
+        covariance += both.blocks[k][i] * both.blocks[k][j];
+      table << Form(" & $%.2f$",
+                    covariance / (both.total_errs[i] * both.total_errs[j]));
+    }
+    table << Form(" & %.2f", both.weights[i]) << " \\\\" << std::endl;
+  }
+  table << "\\bottomrule" << std::endl;
+  table << "\\end{tabular}" << std::endl;
+  table.close();
+  EchoFile(correlation_path);
+}
+
 // tag: the RESULT_TAG the rows were written with (results/ge_<tag>.result).
 // alt_tag: the same analysis under the other transfer model (offset against
 // gain, which no line inside the calibrated range can decide); each run is
@@ -490,7 +686,7 @@ Double_t UncorrelatedMean(const std::vector<Row> &rows,
 // escape_tag: the same analysis without the 95.902 keV escapes; each run's
 // correction (its Ge with them minus without) is printed. "" leaves it out.
 void CombineGeResult(
-    const char *tag = "tau20_sigpb_esc_pxday",
+    const char *tag = PRODUCTION_TAG,
     const char *alt_tag = "tau20_sigpb_esc_oxfer_pxday",
     const char *escape_up_tag = "tau20_sigpb_esc_escup_pxday",
     const char *escape_down_tag = "tau20_sigpb_esc_escdn_pxday",
@@ -636,23 +832,22 @@ void CombineGeResult(
   }
 
   std::cout << std::endl;
-  std::cout << "----- outlier removal (as in the published approach) -----"
-            << std::endl;
-  Double_t nuisance = both.valid ? OutlierNuisance(rows, kept, both.mean) : 0;
-  Double_t quoted_err = std::sqrt(both.err * both.err + nuisance * nuisance);
+  std::cout << "----- outlier check (printed, not charged) -----" << std::endl;
+  Double_t largest_shift =
+      both.valid ? LargestOutlierShift(rows, kept, both.mean, both.err) : 0;
   Double_t plain_err = 0;
   Double_t plain = UncorrelatedMean(rows, kept, plain_err);
 
   std::cout << std::endl;
   std::cout << "========== FINAL: Ge-73 gamma energy ==========" << std::endl;
   std::cout << std::setprecision(4);
-  std::cout << "  QUOTED = BLUE of both methods' runs (+) the published "
-               "budget's outlier removal"
-            << std::endl;
-  std::cout << "  E = " << both.mean << " +/- " << both.err << " (BLUE) +/- "
-            << nuisance << " (outlier removal) keV" << std::endl;
-  std::cout << "  E = " << both.mean << " +/- " << quoted_err
-            << " keV  (combined)" << std::endl;
+  std::cout << "  QUOTED = BLUE of both methods' runs" << std::endl;
+  std::cout << "  E = " << both.mean << " +/- " << both.err
+            << " keV  (chi2/ndf " << std::setprecision(2) << both.chi2ndf
+            << ", error scale " << both.scale << "; largest outlier shift "
+            << std::setprecision(1) << largest_shift * 1000.0
+            << " eV, not charged)" << std::endl;
+  std::cout << std::setprecision(4);
   std::cout << "  [uncorrelated weighted mean] " << plain << " +/- "
             << plain_err << " keV" << std::endl;
   if (in_only.valid)
@@ -726,9 +921,6 @@ void CombineGeResult(
             << both.escape_part * 1000.0 << std::setw(8) << both_syst_ev
             << std::setprecision(1) << std::setw(8) << both.err * 1000.0
             << std::endl;
-  std::cout << "  quoted Total = sqrt(" << std::setprecision(1)
-            << both.err * 1000.0 << "^2 + outlier removal " << nuisance * 1000.0
-            << "^2) = " << quoted_err * 1000.0 << " eV" << std::endl;
 
   // The quoted value and its budget, for evaluation/RecommendedValue.cpp and
   // the write-up.
@@ -740,9 +932,7 @@ void CombineGeResult(
       << ".result and its partners. keV." << std::endl;
   out << std::fixed << std::setprecision(7);
   out << "energy " << both.mean << std::endl;
-  out << "energy_err " << quoted_err << std::endl;
-  out << "blue_err " << both.err << std::endl;
-  out << "outlier_removal " << nuisance << std::endl;
+  out << "energy_err " << both.err << std::endl;
   out << "statistical " << both.stat_part << std::endl;
   out << "calibration_offset " << both.off_part << std::endl;
   out << "calibration_gain " << both.mult_part << std::endl;
@@ -752,4 +942,6 @@ void CombineGeResult(
   out << "escape_fractions " << both.escape_part << std::endl;
   out << "blue_chi2_ndf " << both.chi2ndf << std::endl;
   std::cout << "Wrote " << result_path << std::endl;
+  if (TString(tag) == PRODUCTION_TAG)
+    WriteCovarianceTables(rows, kept, both);
 }
