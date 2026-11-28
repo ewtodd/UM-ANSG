@@ -55,7 +55,7 @@ struct DayResult {
   std::vector<TString> direct_labels;
   std::vector<Float_t> direct_mus, direct_errs, direct_chi2s, direct_cal_errs,
       direct_gain_errs;
-  std::vector<Float_t> direct_cal_offs, direct_sys_errs;
+  std::vector<Float_t> direct_cal_offs, direct_sys_errs, direct_continuum_errs;
 };
 
 struct CalFit {
@@ -644,6 +644,10 @@ struct DirectGeResult {
   // fractions) need the held fit alone; production needs both.
   Double_t tail_shift = 0;
   Bool_t tail_valid = kFALSE;
+  // The quadratic continuum's Ge minus the line's, keV, when that fit
+  // converged (continuum_valid).
+  Double_t continuum_shift = 0;
+  Bool_t continuum_valid = kFALSE;
   Bool_t valid = kFALSE;
 };
 
@@ -709,6 +713,25 @@ DirectGeResult FitDirectGe(const TString &sig_run, TF1 *cal, const TString &tag,
       FitDirectGeOnce(events, bin_kev, shape, escape_mus, escape_yields, kFALSE,
                       &held, sig_run, label + "_free_tail");
   PrintDirectFit(label + "_free_tail", free_tail);
+  // The continuum systematic: the held fit on a quadratic continuum, started
+  // at the straight line's minimum so the curvature can only improve on it.
+  // The line stays the result; the curvature's significance is printed.
+  const FitResult quadratic_seed =
+      QuadraticSeedFromLine(held, DIRECT_WINDOW_LO, DIRECT_WINDOW_HI);
+  FitResult quadratic =
+      FitDirectGeOnce(events, bin_kev, shape, escape_mus, escape_yields, kTRUE,
+                      &quadratic_seed, sig_run, label + "_quadratic", kTRUE);
+  PrintDirectFit(label + "_quadratic", quadratic);
+  if (quadratic.valid)
+    std::cout << "DIRECT-CONTINUUM " << label << ": curvature "
+              << std::setprecision(5) << quadratic.quad_bkg_curvature << " +/- "
+              << quadratic.quad_bkg_curvature_error << ", "
+              << std::setprecision(1)
+              << TMath::Abs(quadratic.quad_bkg_curvature /
+                            quadratic.quad_bkg_curvature_error)
+              << " sigma from a line; Ge " << std::setprecision(1)
+              << 1000.0 * (quadratic.peaks[0].mu - held.peaks[0].mu)
+              << " eV from the line's" << std::endl;
 
   out.mu = held.peaks[0].mu;
   out.mu_err = held.peaks[0].mu_error;
@@ -722,6 +745,14 @@ DirectGeResult FitDirectGe(const TString &sig_run, TF1 *cal, const TString &tag,
     std::cerr << "ERROR: the free-tail fit of " << sig_run
               << " did not converge; this result set has no tail systematic"
               << std::endl;
+  }
+  if (quadratic.valid) {
+    out.continuum_shift = quadratic.peaks[0].mu - held.peaks[0].mu;
+    out.continuum_valid = kTRUE;
+  } else {
+    std::cerr << "ERROR: the quadratic-continuum fit of " << sig_run
+              << " did not converge; this result set has no continuum "
+              << "systematic" << std::endl;
   }
   return out;
 }
@@ -1182,8 +1213,10 @@ DayResult ProcessLineCalDay(const LineCalConfig &cfg) {
   DirectGeResult direct =
       FitDirectGe(cfg.postcal_sig, cal, cfg.date_label, shape);
   if (direct.valid) {
-    // The tail systematic is the whole free - held shift.
+    // The tail and continuum systematics are the whole free - held and
+    // quadratic - linear shifts.
     Double_t tail_sys = TMath::Abs(direct.tail_shift);
+    Double_t continuum_sys = TMath::Abs(direct.continuum_shift);
     result.direct_labels.push_back(cfg.ge_label + " [direct]");
     result.direct_mus.push_back(direct.mu);
     result.direct_errs.push_back(direct.mu_err);
@@ -1192,10 +1225,13 @@ DayResult ProcessLineCalDay(const LineCalConfig &cfg) {
     result.direct_cal_offs.push_back(ge_cal_off);
     result.direct_gain_errs.push_back(0.0f);
     result.direct_sys_errs.push_back(tail_sys);
+    result.direct_continuum_errs.push_back(continuum_sys);
     std::cout << "Direct Ge mu for " << cfg.date_label << ": " << std::fixed
               << std::setprecision(4) << direct.mu << " +/- " << direct.mu_err
               << " (fit) +/- " << tail_sys << " (sys: free tail "
-              << std::showpos << direct.tail_shift << std::noshowpos
+              << std::showpos << direct.tail_shift << std::noshowpos << ") +/- "
+              << continuum_sys << " (sys: quadratic continuum " << std::showpos
+              << direct.continuum_shift << std::noshowpos
               << ") keV (chi2/ndf = " << std::setprecision(3) << direct.chi2
               << ")" << std::endl;
   }
@@ -1355,7 +1391,7 @@ void CalibrateAndFit() {
   std::ofstream out(result_path.Data());
   out << "# Ge-73 gamma energy results   tag=" << RESULT_TAG << std::endl;
   out << "# method  ge_mu  fit_err  cal_err  bkg_err  chi2  gain_err  cal_off  "
-         "sys_err  anchor_err  label"
+         "sys_err  anchor_err  cont_err  label"
       << std::endl;
   out << std::fixed << std::setprecision(6);
 
@@ -1376,8 +1412,8 @@ void CalibrateAndFit() {
           i < days[d]->ge_anchor_errs.size() ? days[d]->ge_anchor_errs[i] : 0;
       out << "insitu  " << days[d]->ge_mus[i] << "  " << days[d]->ge_errs[i]
           << "  " << ce << "  " << be << "  " << days[d]->ge_chi2s[i] << "  "
-          << gz << "  " << co << "  " << 0.0 << "  " << ae << "  "
-          << SanitizeLabel(days[d]->ge_labels[i]) << std::endl;
+          << gz << "  " << co << "  " << 0.0 << "  " << ae << "  " << 0.0
+          << "  " << SanitizeLabel(days[d]->ge_labels[i]) << std::endl;
       std::cout << std::left << std::setw(50) << days[d]->ge_labels[i] << ": "
                 << std::fixed << std::setprecision(4) << days[d]->ge_mus[i]
                 << " +/- " << days[d]->ge_errs[i] << " (fit) +/- " << ce
@@ -1395,6 +1431,9 @@ void CalibrateAndFit() {
           i < days[d]->direct_cal_errs.size() ? days[d]->direct_cal_errs[i] : 0;
       Float_t se =
           i < days[d]->direct_sys_errs.size() ? days[d]->direct_sys_errs[i] : 0;
+      Float_t ke = i < days[d]->direct_continuum_errs.size()
+                       ? days[d]->direct_continuum_errs[i]
+                       : 0;
       out << "direct  " << days[d]->direct_mus[i] << "  "
           << days[d]->direct_errs[i] << "  " << ce << "  " << 0.0 << "  "
           << days[d]->direct_chi2s[i] << "  "
@@ -1404,13 +1443,13 @@ void CalibrateAndFit() {
           << "  "
           << (i < days[d]->direct_cal_offs.size() ? days[d]->direct_cal_offs[i]
                                                   : 0.0f)
-          << "  " << se << "  " << 0.0 << "  "
+          << "  " << se << "  " << 0.0 << "  " << ke << "  "
           << SanitizeLabel(days[d]->direct_labels[i]) << std::endl;
       std::cout << std::left << std::setw(50) << days[d]->direct_labels[i]
                 << ": " << std::fixed << std::setprecision(4)
                 << days[d]->direct_mus[i] << " +/- " << days[d]->direct_errs[i]
-                << " (fit) +/- " << ce << " (cal) +/- " << se << " (sys) keV"
-                << std::endl;
+                << " (fit) +/- " << ce << " (cal) +/- " << se << " (tail) +/- "
+                << ke << " (continuum) keV" << std::endl;
     }
   }
   out.close();

@@ -2,11 +2,12 @@
 //
 // Reads the per-run rows written by CalibrateAndFit.cpp:
 //   method(insitu|direct) ge_mu fit_err cal_err bkg_err chi2 gain_err
-//   cal_off sys_err anchor_err label
+//   cal_off sys_err anchor_err cont_err label
 //
 // The quoted value is the BLUE of every run of both methods: Method 1
 // (in-situ, 01/13) and Method 2 (the direct fit of the no-shield run, 01/15,
-// with its own systematic in sys_err: the Ge tail held or free). The
+// with its own systematics: the Ge tail held or free in sys_err, the continuum
+// linear or quadratic in cont_err). The
 // calibration is split into its correlated (Am reference) and independent
 // (signal-run Pb pin) parts, and the transfer model (gain against offset, from
 // a second result set; each run at the midpoint of the two, half the difference
@@ -50,6 +51,9 @@ struct Row {
   TString label;
   Double_t mu = 0, fit_err = 0, cal_err = 0, bkg_err = 0, chi2 = 0;
   Double_t gain_err = 0, cal_off = 0, sys_err = 0;
+  // The direct fit's continuum systematic: its Ge on a quadratic continuum
+  // minus on the line.
+  Double_t cont_err = 0;
   // The signal-run Pb anchor's offset error, part of cal_err but independent
   // between runs.
   Double_t anchor_err = 0;
@@ -80,9 +84,9 @@ std::vector<Row> ReadResult(const TString &path) {
     std::string t;
     while (ss >> t)
       tok.push_back(t);
-    // method, then the numeric columns, then the label; cal_off, sys_err and
-    // anchor_err were added later and are read as 0 from a file that predates
-    // them.
+    // method, then the numeric columns, then the label; cal_off, sys_err,
+    // anchor_err and cont_err were added later and are read as 0 from a file
+    // that predates them.
     if (tok.size() < 8)
       continue;
     Row r;
@@ -97,6 +101,7 @@ std::vector<Row> ReadResult(const TString &path) {
     r.cal_off = (tok.size() >= 9) ? std::atof(tok[7].c_str()) : 0.0;
     r.sys_err = (tok.size() >= 10) ? std::atof(tok[8].c_str()) : 0.0;
     r.anchor_err = (tok.size() >= 11) ? std::atof(tok[9].c_str()) : 0.0;
+    r.cont_err = (tok.size() >= 12) ? std::atof(tok[10].c_str()) : 0.0;
     rows.push_back(r);
   }
   return rows;
@@ -227,9 +232,10 @@ std::set<TString> KeptInsituLabels(const std::vector<Row> &rows) {
 struct Combination {
   Double_t mean = 0, err = 0, chi2ndf = 0;
   // Exact decomposition of err^2 with the BLUE weights:
-  // stat^2 + offset^2 + mult^2 + sys^2 + model^2 + escape^2 = err^2.
+  // stat^2 + offset^2 + mult^2 + sys^2 + continuum^2 + model^2 + escape^2 =
+  // err^2.
   Double_t stat_part = 0, off_part = 0, mult_part = 0, sys_part = 0;
-  Double_t model_part = 0, escape_part = 0;
+  Double_t continuum_part = 0, model_part = 0, escape_part = 0;
   // Each combined run: its label, BLUE weight, Ge and total error (the
   // square root of its covariance diagonal).
   std::vector<TString> labels;
@@ -259,7 +265,7 @@ Combination Combine(const std::vector<Row> &rows, Int_t mode,
   // Per-row offset / multiplicative pieces of the calibration, kept apart from
   // the BLUE inputs so err can be decomposed with the weights afterwards. Rows
   // in the shared block sum coherently; own-calibration rows in quadrature.
-  std::vector<Double_t> fit, off, lev, own_off, own_lev, sys;
+  std::vector<Double_t> fit, off, lev, own_off, own_lev, sys, cont;
   std::vector<TString> labels;
   for (size_t i = 0; i < rows.size(); i++) {
     const Row &r = rows[i];
@@ -287,11 +293,12 @@ Combination Combine(const std::vector<Row> &rows, Int_t mode,
     labels.push_back(r.label);
     fit.push_back(r.fit_err);
     sys.push_back(r.sys_err);
+    cont.push_back(r.cont_err);
     c_model.push_back(r.model_shift);
     c_esc.push_back(r.escape_shift);
     if (am_ref_group) {
-      diag.push_back(
-          std::sqrt(r.fit_err * r.fit_err + r.sys_err * r.sys_err + a * a));
+      diag.push_back(std::sqrt(r.fit_err * r.fit_err + r.sys_err * r.sys_err +
+                               r.cont_err * r.cont_err + a * a));
       c_ref.push_back(ref);
       c_xfer.push_back(g);
       off.push_back(o);
@@ -302,7 +309,8 @@ Combination Combine(const std::vector<Row> &rows, Int_t mode,
       // Own calibration: fold it into the diagonal, contribute to neither
       // shared block.
       diag.push_back(std::sqrt(r.fit_err * r.fit_err + r.cal_err * r.cal_err +
-                               r.sys_err * r.sys_err));
+                               r.sys_err * r.sys_err +
+                               r.cont_err * r.cont_err));
       c_ref.push_back(0.0);
       c_xfer.push_back(0.0);
       off.push_back(0.0);
@@ -338,11 +346,12 @@ Combination Combine(const std::vector<Row> &rows, Int_t mode,
   }
   if (b.valid) {
     Double_t stat2 = 0, so = 0, sl = 0, sx = 0, own_o2 = 0, own_l2 = 0;
-    Double_t sys2 = 0, sm = 0, se = 0;
+    Double_t sys2 = 0, cont2 = 0, sm = 0, se = 0;
     for (Int_t i = 0; i < b.n; i++) {
       Double_t wi = b.w[i];
       stat2 += wi * wi * fit[i] * fit[i];
       sys2 += wi * wi * sys[i] * sys[i];
+      cont2 += wi * wi * cont[i] * cont[i];
       sm += wi * c_model[i];
       se += wi * c_esc[i];
       so += wi * off[i];
@@ -355,6 +364,7 @@ Combination Combine(const std::vector<Row> &rows, Int_t mode,
     v.off_part = std::sqrt(so * so + own_o2) * b.scale;
     v.mult_part = std::sqrt(sl * sl + sx * sx + own_l2) * b.scale;
     v.sys_part = std::sqrt(sys2) * b.scale;
+    v.continuum_part = std::sqrt(cont2) * b.scale;
     v.model_part = std::fabs(sm) * b.scale;
     v.escape_part = std::fabs(se) * b.scale;
   }
@@ -456,7 +466,8 @@ Double_t UncorrelatedMean(const std::vector<Row> &rows,
     if (!UsedInBoth(r, kept))
       continue;
     Double_t var = r.fit_err * r.fit_err + r.cal_err * r.cal_err +
-                   r.sys_err * r.sys_err + r.model_shift * r.model_shift +
+                   r.sys_err * r.sys_err + r.cont_err * r.cont_err +
+                   r.model_shift * r.model_shift +
                    r.escape_shift * r.escape_shift;
     if (!(var > 0))
       continue;
@@ -607,6 +618,7 @@ void CombineGeResult(
               << " (+) cal offset " << both.off_part
               << " (+) cal multiplicative " << both.mult_part
               << " (+) systematics: Ge tail " << both.sys_part
+              << " (+) direct-fit continuum " << both.continuum_part
               << " (+) transfer model " << both.model_part
               << " (+) escape fractions " << both.escape_part << std::endl;
     std::cout
@@ -666,14 +678,15 @@ void CombineGeResult(
             << std::setw(10) << "Eg[keV]" << std::setw(8) << "Fit"
             << std::setw(8) << "Offset" << std::setw(8) << "Mult."
             << std::setw(8) << "Cal." << std::setw(8) << "Sys." << std::setw(8)
-            << "Model" << std::setw(8) << "Esc." << std::setw(8) << "Syst."
-            << std::setw(8) << "Total" << std::endl;
+            << "Cont." << std::setw(8) << "Model" << std::setw(8) << "Esc."
+            << std::setw(8) << "Syst." << std::setw(8) << "Total" << std::endl;
   for (size_t i = 0; i < rows.size(); i++) {
     if (rows[i].method != "insitu" && rows[i].method != "direct")
       continue;
     Double_t fit_ev = rows[i].fit_err * 1000.0;
     Double_t cal_ev = rows[i].cal_err * 1000.0;
     Double_t sys_ev = rows[i].sys_err * 1000.0;
+    Double_t cont_ev = rows[i].cont_err * 1000.0;
     Double_t model_ev = rows[i].model_shift * 1000.0;
     Double_t esc_ev = rows[i].escape_shift * 1000.0;
     // With the signal-run anchor, the offset is that run's own.
@@ -682,8 +695,8 @@ void CombineGeResult(
                           : std::min(rows[i].cal_off * 1000.0, cal_ev);
     Double_t mult_ev =
         std::sqrt(std::max(0.0, cal_ev * cal_ev - off_ev * off_ev));
-    Double_t syst_ev =
-        std::sqrt(sys_ev * sys_ev + model_ev * model_ev + esc_ev * esc_ev);
+    Double_t syst_ev = std::sqrt(sys_ev * sys_ev + cont_ev * cont_ev +
+                                 model_ev * model_ev + esc_ev * esc_ev);
     Double_t tot_ev =
         std::sqrt(fit_ev * fit_ev + cal_ev * cal_ev + syst_ev * syst_ev);
     std::cout << std::left << std::setw(46) << rows[i].label << std::right
@@ -691,12 +704,13 @@ void CombineGeResult(
               << rows[i].mu << std::setprecision(2) << std::setw(8) << fit_ev
               << std::setw(8) << off_ev << std::setw(8) << mult_ev
               << std::setw(8) << cal_ev << std::setw(8) << sys_ev
-              << std::setw(8) << model_ev << std::setw(8) << esc_ev
-              << std::setw(8) << syst_ev << std::setprecision(1) << std::setw(8)
-              << tot_ev << std::endl;
+              << std::setw(8) << cont_ev << std::setw(8) << model_ev
+              << std::setw(8) << esc_ev << std::setw(8) << syst_ev
+              << std::setprecision(1) << std::setw(8) << tot_ev << std::endl;
   }
   Double_t both_syst_ev =
       1000.0 * std::sqrt(both.sys_part * both.sys_part +
+                         both.continuum_part * both.continuum_part +
                          both.model_part * both.model_part +
                          both.escape_part * both.escape_part);
   std::cout << std::left << std::setw(46) << "COMBINED (both methods, BLUE)"
@@ -707,6 +721,7 @@ void CombineGeResult(
             << 1000.0 * std::sqrt(both.off_part * both.off_part +
                                   both.mult_part * both.mult_part)
             << std::setw(8) << both.sys_part * 1000.0 << std::setw(8)
+            << both.continuum_part * 1000.0 << std::setw(8)
             << both.model_part * 1000.0 << std::setw(8)
             << both.escape_part * 1000.0 << std::setw(8) << both_syst_ev
             << std::setprecision(1) << std::setw(8) << both.err * 1000.0
@@ -732,6 +747,7 @@ void CombineGeResult(
   out << "calibration_offset " << both.off_part << std::endl;
   out << "calibration_gain " << both.mult_part << std::endl;
   out << "direct_fit_tail " << both.sys_part << std::endl;
+  out << "direct_fit_continuum " << both.continuum_part << std::endl;
   out << "transfer_model " << both.model_part << std::endl;
   out << "escape_fractions " << both.escape_part << std::endl;
   out << "blue_chi2_ndf " << both.chi2ndf << std::endl;

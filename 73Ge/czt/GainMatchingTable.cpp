@@ -15,6 +15,7 @@
 #include <TString.h>
 #include <TSystem.h>
 
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -52,7 +53,8 @@ struct RunResult {
 };
 
 // The rows of one result file: method ge_mu fit_err cal_err bkg_err chi2 ...
-// label, '#' lines skipped.
+// label, '#' lines skipped; the label is the last field, whatever the number
+// of columns before it.
 Bool_t ReadResults(const TString &path, std::vector<RunResult> &rows) {
   std::ifstream in(path.Data());
   if (!in) {
@@ -64,15 +66,16 @@ Bool_t ReadResults(const TString &path, std::vector<RunResult> &rows) {
     if (line.empty() || line[0] == '#')
       continue;
     std::istringstream fields(line);
-    std::string method, label;
-    Double_t ge = 0, fit_err = 0, cal_err = 0, bkg_err = 0, chi2 = 0;
-    Double_t gain_err = 0, cal_off = 0, sys_err = 0, anchor_err = 0;
-    fields >> method >> ge >> fit_err >> cal_err >> bkg_err >> chi2 >>
-        gain_err >> cal_off >> sys_err >> anchor_err >> label;
+    std::vector<std::string> tokens;
+    std::string token;
+    while (fields >> token)
+      tokens.push_back(token);
+    if (tokens.size() < 7)
+      continue;
     RunResult row;
-    row.label = label.c_str();
-    row.ge_kev = ge;
-    row.chi2_ndf = chi2;
+    row.label = tokens.back().c_str();
+    row.ge_kev = std::atof(tokens[1].c_str());
+    row.chi2_ndf = std::atof(tokens[5].c_str());
     rows.push_back(row);
   }
   return kTRUE;

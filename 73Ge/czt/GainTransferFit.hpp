@@ -320,13 +320,14 @@ struct EscapeFractions {
 // which CaptureEscapeFraction.cpp measures in the 01/15 beam background run
 // (no shield, no Pb): an unbinned fit of both Cd escape pairs as one yield, Cd
 // K-alpha held to Cd K-beta and the Te escapes to Cd K-alpha by the Geant4
-// ratios below. The macro prints its values against these and writes them to
-// results/escape_fractions.result.
-const EscapeFractions ESCAPES_INSIDE = {{0.05154, 0.01404, 0.00275, 0.00083}};
-// Their relative uncertainty: the fit's statistics (0.0016 on Cd K-beta) and
-// the largest shift over its alternatives, the photopeak width and a quadratic
-// continuum (0.0008).
-const Double_t ESCAPES_INSIDE_REL_ERR = 0.125;
+// ratios below, over the direct fit's range (DIRECT_WINDOW_LO-HI) on the
+// quadratic continuum that range prefers. The macro prints its values against
+// these and writes them to results/escape_fractions.result.
+const EscapeFractions ESCAPES_INSIDE = {{0.05506, 0.01500, 0.00294, 0.00088}};
+// Their relative uncertainty: the fit's statistics (0.0012 on Cd K-beta) and
+// the largest shift over its alternatives, the photopeak width and a straight
+// line over 66-74.5 keV (0.0010).
+const Double_t ESCAPES_INSIDE_REL_ERR = 0.100;
 // Geant4's ratios for captures inside the crystal, families of the
 // czt96_surface run (geant4/Escape96Plots.cpp prints them).
 const Double_t GEANT4_INSIDE_CD_KA_OVER_CD_KB = 3.671;
@@ -1123,8 +1124,12 @@ inline RateSubResult FitRateSubPhases(const std::vector<TH1D *> &sigs,
 // day's escape fractions times its Gaussian yield, the line measured in the
 // same run on comb-period bins with the Ge tail. The same fit with Ge's tail
 // free, started from the held one, gives the tail systematic: both the source
-// lines' tail and Ge's own can be defended. The fit starts cold; it needs no
-// saved seed.
+// lines' tail and Ge's own can be defended. The same fit on a quadratic
+// continuum gives the continuum systematic: the escape fractions' fit over
+// this range, in the day's active background run, needs the curvature, so it
+// was tried here too, where the line is preferred (CalibrateAndFit prints the
+// curvature's significance) and Ge depends on the choice only weakly. The fit
+// starts cold; it needs no saved seed.
 const Double_t DIRECT_WINDOW_LO = 62.0;
 const Double_t DIRECT_WINDOW_HI = 78.0;
 // The 95.902 keV line's window, as AverageCaptureLine's callers bin it.
@@ -1169,7 +1174,22 @@ inline CaptureLine MeasureDirectCaptureLine(const std::vector<Double_t> &events,
   return line;
 }
 
-// One direct fit: the Ge tail held at the source-run tail, or free. A seed,
+// A straight line's fit as the start of a quadratic one over the same range:
+// AU's line is 1 + s x, its quadratic 1 + a T1(u) + b T2(u) with u = k (x - m)
+// the range mapped onto [-1, 1], so the line is a = s / (k (1 + s m)), b = 0.
+inline FitResult QuadraticSeedFromLine(const FitResult &linear, Double_t lo,
+                                       Double_t hi) {
+  FitResult seed = linear;
+  const Double_t k = 2.0 / (hi - lo);
+  const Double_t m = 0.5 * (lo + hi);
+  const Double_t s = linear.lin_bkg_slope;
+  seed.lin_bkg_slope = s / (k * (1.0 + s * m));
+  seed.quad_bkg_curvature = 0;
+  return seed;
+}
+
+// One direct fit: the Ge tail held at the source-run tail, or free, on a
+// linear continuum or, for the continuum systematic, a quadratic one. A seed,
 // when given, starts the fit.
 inline FitResult FitDirectGeOnce(const std::vector<Double_t> &events,
                                  Double_t bin_kev, const RateSubShape &shape,
@@ -1177,13 +1197,16 @@ inline FitResult FitDirectGeOnce(const std::vector<Double_t> &events,
                                  const std::vector<Double_t> &escape_yields,
                                  Bool_t hold_tail, const FitResult *seed,
                                  const TString &input_name,
-                                 const TString &label) {
+                                 const TString &label,
+                                 Bool_t quadratic = kFALSE) {
   RooFitUtils sim;
   sim.SetTailRatioMax(TAIL_RATIO_MAX);
   std::vector<Double_t> mus(1, (Double_t)E_NEAR_GE);
   const Bool_t flat_continuum = kFALSE;
   sim.AddChannel("direct", events, DIRECT_WINDOW_LO, DIRECT_WINDOW_HI, bin_kev,
-                 1, mus, flat_continuum, kFALSE, kTRUE, kFALSE, kFALSE);
+                 1, mus, flat_continuum, kFALSE, kTRUE, kFALSE, kFALSE,
+                 std::vector<Bool_t>(), kFALSE, kFALSE, kFALSE,
+                 std::vector<Bool_t>(), std::vector<Bool_t>(), quadratic);
   if (hold_tail) {
     sim.HoldParameter("direct:LowExpTailAmplitude1",
                       FullRangeTailRatio(shape.ge_tail_height_ratio,
