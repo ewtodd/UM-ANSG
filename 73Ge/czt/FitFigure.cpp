@@ -4,9 +4,9 @@
 // (PlottingUtils::SetFitFigureObjectsSaved). Each line is drawn
 // as its whole shape, Gaussian core and low-side tail, on the continuum.
 //
-// Writes plots/czt/figures: each figure on a linear y axis and, as log_*, on
-// a log one, at the letter's width and, as wide_*, wider for the
-// dissertation's full-width panels (two to a page).
+// Writes plots/czt/figures: each figure on a log y axis, as log_wide_* for the
+// dissertation's full-width panels (two to a page) and, for the runs the
+// letter shows, as log_* at the letter's width.
 //
 // Usage: root -b -q 'FitFigure.cpp+'
 #include "FigureStyle.hpp"
@@ -56,12 +56,14 @@ struct FigureSpec {
   TString fit_name;    // CalibrateAndFit's plot name, without "log_"
   TString output_name; // this figure
   TString data_label;
-  // The linear copy's axis starts just under the data rather than at 0.85
-  // of the continuum, for a spectrum whose lines rise little above it.
-  Bool_t tight_linear_axis;
+  // The axis starts just under the data rather than at 0.85 of the
+  // continuum, for a spectrum whose lines rise little above it.
+  Bool_t tight_axis;
   // The fit's row in CalibrateAndFit's results/ge_<tag>.result files, whose
   // Ge centroids' midpoint (OFFSET_TRANSFER_TAG) the legend quotes.
   TString result_label;
+  // Drawn at the letter's width too: the runs the letter shows.
+  Bool_t in_letter;
 };
 
 // The Ge centroid, keV, of the row labelled label in a ge_<tag>.result file
@@ -279,13 +281,9 @@ void DrawFit(const TString &fits_dir, const TString &gain_result_path,
       data, kBlack, Form(";Energy [keV];Counts / %.0f eV", bin_ev));
   data->SetMarkerStyle(20);
   data->SetMarkerSize(0.9);
-  // Counts in thousands, as on the figures with larger spectra. ROOT writes
-  // a narrow range of six-digit counts as 0.145 x 10^6 unless it may keep a
-  // fourth digit.
-  data->GetYaxis()->SetMaxDigits(figure.tight_linear_axis ? 4 : 3);
-  // The log copy starts at the same minimum; ConfigureLogYAxis lowers it to a
-  // labelled power of ten where that is near enough.
-  const Double_t y_min = figure.tight_linear_axis
+  // ConfigureLogYAxis lowers this minimum to a labelled power of ten where
+  // that is near enough.
+  const Double_t y_min = figure.tight_axis
                              ? bkg_min - 0.15 * (data_max - bkg_min)
                              : 0.85 * bkg_min;
   data->SetMinimum(y_min);
@@ -327,18 +325,8 @@ void DrawFit(const TString &fits_dir, const TString &gain_result_path,
   // spectrum's.
   FigureStyle::FitTitleToLabels(lower, pull_frame,
                                 FigureStyle::PullPanelLabels());
-  // On a wider canvas ROOT's own title offset grows with the pad's width and
-  // would leave the narrower margin; set it beside labels of up to three
-  // digits instead.
-  if (wider) {
-    std::vector<TString> linear_labels;
-    linear_labels.push_back("000");
-    FigureStyle::FitTitleToLabels(upper, data, linear_labels);
-  }
   const TString output_name = prefix + figure.output_name;
-  PlottingUtils::SaveFigure(canvas, output_name, "", PlotSaveOptions::kLINEAR);
-  // The log copy: labels at 1 and 5 x 10^n chosen from the data, its title
-  // beside them.
+  // Labels at 1 and 5 x 10^n chosen from the data, the title beside them.
   std::vector<TString> log_labels =
       FigureStyle::ConfigureLogYAxis(data, upper, y_min, data_max, data_share);
   FigureStyle::FitTitleToLabels(upper, data, log_labels);
@@ -362,31 +350,44 @@ void FitFigure() {
   FigureSpec cu10 = {
       "PostCal_CuShield10_sig_CuShieldSignal_10Percent_20260113_postcal_"
       "CuShield10",
-      "czt_fit_cu10", "Signal run, Cu shield, 10% power", kFALSE,
-      "Cu_Shield_Signal_10%_(01/13)"};
+      "czt_fit_cu10",
+      "Signal run, Cu shield, 10% power",
+      kFALSE,
+      "Cu_Shield_Signal_10%_(01/13)",
+      kTRUE};
   FigureSpec cd10 = {
       "PostCal_CdShield10_sig_CdShieldSignal_10Percent_20260113_postcal_"
       "CdShield10",
-      "czt_fit_cd10", "Signal run, Cd shield, 10% power", kFALSE,
-      "Cd_Shield_Signal_10%_(01/13)"};
+      "czt_fit_cd10",
+      "Signal run, Cd shield, 10% power",
+      kFALSE,
+      "Cd_Shield_Signal_10%_(01/13)",
+      kFALSE};
   FigureSpec cd25 = {
       "PostCal_CdShield25_sig_CdShieldSignal_25Percent_20260113_postcal_"
       "CdShield25",
-      "czt_fit_cd25", "Signal run, Cd shield, 25% power", kFALSE,
-      "Cd_Shield_Signal_25%_(01/13)"};
+      "czt_fit_cd25",
+      "Signal run, Cd shield, 25% power",
+      kFALSE,
+      "Cd_Shield_Signal_25%_(01/13)",
+      kFALSE};
   // Method 2's direct fit of the no-shield run, whose Ge line rises about 10%
   // above the continuum.
   FigureSpec noshield = {
-      "Direct_20260115_direct_NoShieldSignal_5Percent_20260115", "czt_fit_0115",
-      "Signal run, no shield, 5% power", kTRUE,
-      "No_Shield_Signal_5%_(01/15)_[direct]"};
+      "Direct_20260115_direct_NoShieldSignal_5Percent_20260115",
+      "czt_fit_0115",
+      "Signal run, no shield, 5% power",
+      kTRUE,
+      "No_Shield_Signal_5%_(01/15)_[direct]",
+      kTRUE};
   figures.push_back(cu10);
   figures.push_back(cd10);
   figures.push_back(cd25);
   figures.push_back(noshield);
   for (size_t i = 0; i < figures.size(); i++) {
-    DrawFit(fits_dir, gain_result_path, offset_result_path, figures[i],
-            LETTER_CANVAS_W, "");
+    if (figures[i].in_letter)
+      DrawFit(fits_dir, gain_result_path, offset_result_path, figures[i],
+              LETTER_CANVAS_W, "");
     DrawFit(fits_dir, gain_result_path, offset_result_path, figures[i],
             DISSERTATION_CANVAS_W, "wide_");
   }
