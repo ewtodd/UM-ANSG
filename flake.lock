@@ -216,11 +216,11 @@
         "root-src": "root-src"
       },
       "locked": {
-        "lastModified": 1795744590,
-        "narHash": "sha256-3ihM0tOY3NVAq0Gdk3rxOoJpS60L7eZzXii+ZUaPBsc=",
+        "lastModified": 1795839774,
+        "narHash": "sha256-/kuVzUkd2mpyu5p6PfnDwjIXY2m7aY3gLWb4hXIvnYs=",
         "owner": "ewtodd",
         "repo": "Analysis-Utilities",
-        "rev": "38914795c2711612eb4fbd487c22b27402806b23",
+        "rev": "df046616572bb3c94d5dc127330faa948a971a36",
         "type": "github"
       },
       "original": {
