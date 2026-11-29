@@ -277,16 +277,25 @@ inline Double_t RiseGain(Double_t rise_ns) {
   return g_rise_gain->Eval(rise_ns);
 }
 
+// A map applied to each event's energy before it is filled (a calibration),
+// with whatever it needs in context.
+typedef Double_t (*EnergyMap)(Double_t, const void *);
+
 // The trapezoid spectrum of the given runs on the Am-only scale, each height
 // divided by the rise gain (unless g_rise_gain_correction is off), events
-// with a 10-90% rise in [rise_lo_ns, rise_hi_ns).
+// with a 10-90% rise in [rise_lo_ns, rise_hi_ns); with map, each event's
+// energy on that scale is passed through it first, so a calibration is
+// applied to the events and not to the histogram's bins. The spectrum runs
+// from 0 to e_max keV.
 inline TH1D *FillRise(const std::vector<TString> &runs, const TString &name,
-                      Double_t rise_lo_ns, Double_t rise_hi_ns) {
+                      Double_t rise_lo_ns, Double_t rise_hi_ns,
+                      EnergyMap map = nullptr, const void *context = nullptr,
+                      Double_t e_max = 120.0) {
   TChain chain("features");
   for (size_t i = 0; i < runs.size(); i++)
     chain.Add(FeaturesFile(runs[i]));
   TH1D *h = new TH1D(name, Form(";Energy [keV];Counts / %.0f eV", 1000.0 * BIN),
-                     (Int_t)(120.0 / BIN + 0.5), 0, 120);
+                     (Int_t)(e_max / BIN + 0.5), 0, e_max);
   h->SetDirectory(nullptr);
   Float_t height = 0, rise = 0;
   chain.SetBranchStatus("*", 0);
@@ -302,7 +311,8 @@ inline TH1D *FillRise(const std::vector<TString> &runs, const TString &name,
         rise_ns >= rise_hi_ns)
       continue;
     Double_t gain = g_rise_gain_correction ? RiseGain(rise_ns) : 1.0;
-    h->Fill(height * KEV_PER_UNIT / gain);
+    Double_t e = height * KEV_PER_UNIT / gain;
+    h->Fill(map ? map(e, context) : e);
   }
   return h;
 }
@@ -375,6 +385,35 @@ inline Double_t PeakShape(Double_t x, Double_t mu, Double_t sigma,
   return FittingFunctions::PeakFunction(&x, par);
 }
 
+// A line's counts, its core and exponential tails, per count in its core.
+// The tails are ratios of the core's height with decays in units of sigma,
+// so the ratio is the same at any sigma. The step is left out: its shelf runs
+// under the whole window at one height for every line (STEP_SOURCE) and is
+// no part of a line's count. Lines are counted whole wherever a count is
+// compared between fits, since a fit's split of a line into core and low
+// tail moves with the tail's free parameters (the capture line's low tail
+// ranges over 0.1-2 of the core's height); the last shape's value is kept.
+inline Double_t CountsPerCore(const Double_t *shape) {
+  static Double_t last[N_SHAPE] = {-1, -1, -1, -1, -1};
+  static Double_t value = 1;
+  Bool_t same = kTRUE;
+  for (Int_t k = 1; k < N_SHAPE; k++)
+    same = same && shape[k] == last[k];
+  if (same)
+    return value;
+  Double_t no_step[N_SHAPE] = {0, shape[1], shape[2], shape[3], shape[4]};
+  const Double_t lo = -(8.0 + 12.0 * shape[2]);
+  const Double_t hi = 8.0 + (shape[3] > 0 ? 12.0 * shape[4] : 0.0);
+  const Double_t dx = 0.02;
+  Double_t sum = 0;
+  for (Double_t x = lo + 0.5 * dx; x < hi; x += dx)
+    sum += PeakShape(x, 0, 1.0, no_step);
+  value = sum * dx / BIN;
+  for (Int_t k = 0; k < N_SHAPE; k++)
+    last[k] = shape[k];
+  return value;
+}
+
 // The shape's start in a staged fit, the step at parameter first and the
 // rest after it in PeakShape's order: step and low tail free, high tail off.
 inline void StartShape(TF1 *f, Int_t first) {
@@ -420,8 +459,11 @@ const Double_t HIGH_EXP_DECAY_SOURCE[N_RISE_SLICES] = {0.631, 0.546, 0.511,
 Double_t g_source_low_exp = LOW_EXP_SOURCE[0];
 Double_t g_source_low_exp_decay = LOW_EXP_DECAY_SOURCE[0];
 // The last capture-line fit's tails: low amplitude, its decay, high
-// amplitude, its decay.
+// amplitude, its decay; its Gaussian width; and its whole count (core and
+// tails, CountsPerCore), which the in-run fit's escapes are held to.
 Double_t g_capture_tail[4] = {0, 1.0, 0, 1.0};
+Double_t g_capture_sigma = 0;
+Double_t g_capture_counts = 0;
 
 // The source low tail for a fit spanning the slices first to last: their
 // mean.
@@ -553,6 +595,9 @@ struct PeakFit {
   Double_t mu = 0, mu_err = 0, area = 0, area_err = 0, sigma = 0, chi2 = 0;
   Double_t tail[4] = {0, 1.0, 0, 1.0};
   Double_t tail_err[4] = {0, 0, 0, 0};
+  // The core's counts (area) and the tails' (CountsPerCore), set by
+  // FitCaptureLine.
+  Double_t counts = 0;
 };
 
 // [0] continuum at mu [1] its slope [2] sigma [3] the core's counts [4] mu
@@ -610,6 +655,11 @@ inline PeakFit FitCaptureLine(TH1D *h, const TString &tag) {
                         "capture_" + tag, kTRUE);
   for (Int_t k = 0; k < 4; k++)
     g_capture_tail[k] = fit.tail[k];
+  g_capture_sigma = fit.sigma;
+  Double_t shape[N_SHAPE] = {0, fit.tail[0], fit.tail[1], fit.tail[2],
+                             fit.tail[3]};
+  fit.counts = fit.area * CountsPerCore(shape);
+  g_capture_counts = fit.counts;
   return fit;
 }
 
@@ -634,13 +684,16 @@ enum {
   Q_KA2_R,
   Q_KB1_A,
   Q_KB2_R,
-  Q_ESC_A,  // the Cd K-beta escape's yield; the others tied to it
+  Q_ESC_A,  // the Cd K-beta escapes' whole count (CountsPerCore); the other
+            // escapes tied to it; held by FitInRun (g_escape_fraction)
   Q_GE_SIG, // Ge's own width and shape, only with g_ge_own_shape
   Q_GE_STEP,
   Q_GE_LOW_EXP,
   Q_GE_LOW_EXP_DECAY,
   Q_GE_HIGH_EXP,
   Q_GE_HIGH_EXP_DECAY,
+  Q_BKG_CURV, // the continuum's curvature per keV^2, held at the side bands'
+              // in the quadratic-continuum variant and at 0 otherwise
   N_Q
 };
 
@@ -671,6 +724,10 @@ inline void ResetKbGroups() {
 // position on the spectrum's scale.
 Double_t g_escape_weight[ReferenceLines::N_ESCAPE_LINES];
 Double_t g_capture_meas = ReferenceLines::CD113_CAPTURE;
+// The escape-width variant: the escape lines at the capture line's Gaussian
+// width (set by FitCaptureLine) instead of the photopeaks' width at their
+// energies, the alternative czt/CaptureEscapeFraction.cpp weighs.
+Bool_t g_escape_capture_width = kFALSE;
 
 // Each escape line's share of its series, Geant4's for captures in CdTe
 // (cdte96_surface, geant4/Escape96Plots.cpp's "shares in family"): Cd Ka1,
@@ -697,9 +754,41 @@ inline void SetEscapeTie(Double_t cd_kb_over_ka, Double_t te_ka_over_cd_kb) {
 // continuum's slope is held at the side bands', the step at the source runs'
 // and the tails are free. A slice whose own fit is unphysical keeps the
 // rise < 281 ns value.
+// Geant4's Te Ka over Cd Kb for captures in CdTe (cdte96_surface, 0.379 /
+// 2.268 % of the full energy) is 0.167, half the measured tie. The no-Ge runs
+// put the excess in the slower slices (the fastest reads 0.21 +- 0.09, and
+// the tie grows to 0.44 below 300 ns and 0.50 below 320 ns), and a free
+// 68.752 keV line does not take it, so it is not Ge from the Si's target: a
+// rise-dependent response at the Te escapes' energies, below Ge. The CZT
+// follows Geant4 here because its Te escapes are too weak to fit; the CdTe
+// keeps the measured tie, which describes those counts, and prints Geant4's
+// as a check (GeBudget.cpp).
 const Double_t TE_CDKB = 0.354, TE_CDKB_ERR = 0.040;
 const Double_t TE_CDKB_SLICE[N_RISE_SLICES] = {0.247, 0.355, 0.395, 0.342};
+const Double_t GEANT4_TE_KA_OVER_CD_KB = 0.167;
 const Double_t KB_KA_NOMINAL = 0.275, KB_KA_ALT = 0.298;
+
+// The escapes' yield, held as the CZT holds its (czt/GainTransferFit.hpp,
+// ESCAPES_INSIDE): the Cd K-beta escapes' count per count of the 95.902 keV
+// photopeak in the same spectrum, both lines whole (CountsPerCore), measured
+// by NoGeEscapes.cpp on the no-Ge Pb runs with Pb Ka2/Ka1 at DDEP's 0.595:
+// rise < 281 ns, and per slice. Free, the yield trades with Pb Ka2/Ka1, since
+// the Cd K-alpha escapes (72.73, 72.92 keV) sit under Pb Ka2 (72.80 keV): the
+// cells' yields ran from 0 to 0.21 of Ge's, low where Pb Ka2/Ka1 was high. The
+// other escapes follow by the tie (SetEscapeTie). A negative fraction frees
+// the yield, the former fit (a check).
+// The days apart, rise < 281 ns: 10/10 0.0421 +- 0.0032, 10/11-12 0.0335 +-
+// 0.0016.
+const Double_t CD_KB_ESCAPE_FRACTION = 0.0351,
+               CD_KB_ESCAPE_FRACTION_ERR = 0.0013;
+const Double_t CD_KB_ESCAPE_FRACTION_SLICE[N_RISE_SLICES] = {0.0369, 0.0408,
+                                                             0.0337, 0.0299};
+Double_t g_escape_fraction = CD_KB_ESCAPE_FRACTION;
+// Pb Ka2/Ka1 is free from the in-run fit's third stage; at or above 0 it is
+// held there instead (DDEP's 0.595, a check that measures the escapes in the
+// Ge runs as NoGeEscapes.cpp does in the no-Ge runs).
+const Double_t PB_KA2_KA1_DDEP = 0.595;
+Double_t g_pb_ka2_ka1_held = -1;
 
 inline Double_t ScalePosition(Double_t e, const Double_t *p) {
   return CurvedScale(e, p[Q_A], p[Q_B], p[Q_KAPPA]);
@@ -716,7 +805,8 @@ inline Double_t Shape(Double_t x, Double_t e, const Double_t *p) {
 }
 
 inline Double_t Bkg(Double_t x, const Double_t *p) {
-  return p[Q_BKG] + p[Q_BKG_SLOPE] * (x - 0.5 * (g_lo + g_hi));
+  Double_t dx = x - 0.5 * (g_lo + g_hi);
+  return p[Q_BKG] + p[Q_BKG_SLOPE] * dx + p[Q_BKG_CURV] * dx * dx;
 }
 
 inline Double_t PbLines(Double_t x, const Double_t *p) {
@@ -733,10 +823,15 @@ inline Double_t PbLines(Double_t x, const Double_t *p) {
 inline Double_t Escapes(Double_t x, const Double_t *p) {
   Double_t e_capture = ScaleEnergy(g_capture_meas, p);
   Double_t v = 0;
-  for (Int_t k = 0; k < ReferenceLines::N_ESCAPE_LINES; k++)
-    v += g_escape_weight[k] *
-         Shape(x, e_capture - ReferenceLines::ESCAPE_XRAY_KEV[k], p);
-  return p[Q_ESC_A] * v;
+  for (Int_t k = 0; k < ReferenceLines::N_ESCAPE_LINES; k++) {
+    Double_t e = e_capture - ReferenceLines::ESCAPE_XRAY_KEV[k];
+    if (g_escape_capture_width)
+      v += g_escape_weight[k] *
+           PeakShape(x, ScalePosition(e, p), g_capture_sigma, &p[Q_STEP]);
+    else
+      v += g_escape_weight[k] * Shape(x, e, p);
+  }
+  return p[Q_ESC_A] / CountsPerCore(&p[Q_STEP]) * v;
 }
 
 inline Double_t GePeak(Double_t x, const Double_t *p) {
@@ -775,11 +870,16 @@ const Double_t SIDEBAND_LOW[2] = {62.8, 63.6};
 const Double_t SIDEBAND_HIGH[2] = {78.5, 82.0};
 
 // The slope variants of the background systematic: the side bands' slope
-// shifted by g_slope_shift of its errors, or a flat continuum.
+// shifted by g_slope_shift of its errors, or a flat continuum. The quadratic
+// variant holds the side bands' quadratic (slope and curvature) instead, the
+// alternative czt/CaptureEscapeFraction.cpp and the CZT direct fit weigh.
 Double_t g_slope_shift = 0;
 Bool_t g_flat_continuum = kFALSE;
-// The side bands' slope and its error in the last StartContinuum.
+Bool_t g_quadratic_continuum = kFALSE;
+// The side bands' slope and its error, and their quadratic's curvature and
+// its error, in the last StartContinuum.
 Double_t g_sideband_slope = 0, g_sideband_slope_err = 0;
+Double_t g_sideband_curv = 0, g_sideband_curv_err = 0;
 
 inline Bool_t InSideband(Double_t x) {
   return (x >= SIDEBAND_LOW[0] && x <= SIDEBAND_LOW[1]) ||
@@ -810,20 +910,81 @@ inline void FitSidebands(TH1D *h, Double_t x0, Double_t &level, Double_t &slope,
   level = (sy - slope * sx) / s;
 }
 
-// The slope held at the side bands' (or a variant's), the level started at
-// the side bands' line and kept high enough that the continuum stays at zero
-// or above across the window.
-inline void StartContinuum(TF1 *f, TH1D *h) {
+// The side bands' quadratic by the same weighted least squares: its value,
+// slope and curvature at x0, and the curvature's error.
+inline void FitSidebandsQuadratic(TH1D *h, Double_t x0, Double_t &level,
+                                  Double_t &slope, Double_t &curv,
+                                  Double_t &curv_err) {
+  Double_t m[5] = {0, 0, 0, 0, 0}, r[3] = {0, 0, 0};
+  for (Int_t b = 1; b <= h->GetNbinsX(); b++) {
+    Double_t x = h->GetBinCenter(b);
+    if (!InSideband(x))
+      continue;
+    Double_t y = h->GetBinContent(b);
+    Double_t w = 1.0 / TMath::Max(y, 1.0);
+    Double_t dx = x - x0;
+    Double_t power = w;
+    for (Int_t k = 0; k < 5; k++) {
+      m[k] += power;
+      if (k < 3)
+        r[k] += power * y;
+      power *= dx;
+    }
+  }
+  TMatrixDSym normal(3);
+  for (Int_t i = 0; i < 3; i++)
+    for (Int_t j = 0; j < 3; j++)
+      normal(i, j) = m[i + j];
+  normal.Invert();
+  Double_t c[3] = {0, 0, 0};
+  for (Int_t i = 0; i < 3; i++)
+    for (Int_t j = 0; j < 3; j++)
+      c[i] += normal(i, j) * r[j];
+  level = c[0];
+  slope = c[1];
+  curv = c[2];
+  curv_err = TMath::Sqrt(normal(2, 2));
+}
+
+// The slope held at the side bands' (or a variant's), with the curvature at
+// zero or, in the quadratic variant, both at the side bands' quadratic; the
+// level started at the side bands' curve and kept high enough that the
+// continuum stays at zero or above across the window. The parameters are
+// the in-run fit's own unless given (a paired fit's no-Ge run); only the
+// in-run fit's own side bands are recorded in g_sideband_*.
+inline void StartContinuum(TF1 *f, TH1D *h, Int_t i_level = Q_BKG,
+                           Int_t i_slope = Q_BKG_SLOPE,
+                           Int_t i_curv = Q_BKG_CURV) {
   const Double_t middle = 0.5 * (g_lo + g_hi);
-  Double_t level = 0;
-  FitSidebands(h, middle, level, g_sideband_slope, g_sideband_slope_err);
-  Double_t slope = g_flat_continuum ? 0.0
-                                    : g_sideband_slope +
-                                          g_slope_shift * g_sideband_slope_err;
-  f->FixParameter(Q_BKG_SLOPE, slope);
-  Double_t floor = TMath::Abs(slope) * 0.5 * (g_hi - g_lo);
-  f->SetParameter(Q_BKG, TMath::Max(level, floor + 1.0));
-  f->SetParLimits(Q_BKG, floor, 10.0 * h->GetMaximum() + 10.0);
+  Double_t level = 0, line_slope = 0, line_slope_err = 0;
+  Double_t quadratic_level = 0, quadratic_slope = 0, curv_fit = 0,
+           curv_fit_err = 0;
+  FitSidebands(h, middle, level, line_slope, line_slope_err);
+  FitSidebandsQuadratic(h, middle, quadratic_level, quadratic_slope, curv_fit,
+                        curv_fit_err);
+  if (i_level == Q_BKG) {
+    g_sideband_slope = line_slope;
+    g_sideband_slope_err = line_slope_err;
+    g_sideband_curv = curv_fit;
+    g_sideband_curv_err = curv_fit_err;
+  }
+  Double_t slope = line_slope, curv = 0;
+  if (g_quadratic_continuum) {
+    level = quadratic_level;
+    slope = quadratic_slope;
+    curv = curv_fit;
+  }
+  slope += g_slope_shift * line_slope_err;
+  if (g_flat_continuum) {
+    slope = 0;
+    curv = 0;
+  }
+  f->FixParameter(i_slope, slope);
+  f->FixParameter(i_curv, curv);
+  Double_t half = 0.5 * (g_hi - g_lo);
+  Double_t floor = TMath::Abs(slope) * half + TMath::Abs(curv) * half * half;
+  f->SetParameter(i_level, TMath::Max(level, floor + 1.0));
+  f->SetParLimits(i_level, floor, 10.0 * h->GetMaximum() + 10.0);
 }
 
 // The width, the shared shape (the step held, the tails held or the high
@@ -878,23 +1039,116 @@ inline void ReleaseInRunShape(TF1 *f) {
   }
 }
 
-// Staged: (1) the scale fixed at the Pb Ka1 peak's offset, ratios fixed, no
-// escapes, the high tail off; (2) the scale released; (3) the ratios,
-// escapes, the width's slope and the high tail released (and Ge's own
-// shape or the curvature in those checks). The caller sets the capture line
-// and the escape tie first.
-inline TF1 *FitInRun(TH1D *h, const TString &tag) {
-  TF1 *f = new TF1("inrun_" + tag, InRunModel, g_lo, g_hi, N_Q);
-  f->SetNpx(3000);
+// ------------------------------------------------------------ paired fit
+
+// The CZT fits each signal run together with its background run
+// (czt/GainTransferFit.hpp, FitBkgGeSimFromSeed): the lines' shape is shared,
+// so the background run, which has no Ge line, pins the shape of the lines
+// beside Ge, while each run keeps its own Pb centroids and yields. The CdTe
+// pairs each cell's Ge runs with the same day's no-Ge Pb runs in the same
+// rise slice (NoGePbRuns), fitted as one histogram, the pair's window laid
+// just above the Ge runs' (g_pair_offset). Shared: the width, the step and
+// tails, the curvature kappa. The pair's own: its scale, continuum, Pb
+// yields and ratios, and its escapes, held at the same fraction of its own
+// capture line (g_pair_capture_*); no Ge line. g_pair_pb_shared shares the Pb
+// ratios as well (a check).
+enum {
+  P_A = N_Q,
+  P_B,
+  P_BKG,
+  P_BKG_SLOPE,
+  P_BKG_CURV,
+  P_KA1_A,
+  P_KA2_R,
+  P_KB1_A,
+  P_KB2_R,
+  P_ESC_A,
+  N_PAIR
+};
+Double_t g_pair_offset = 0;
+Double_t g_pair_capture_meas = ReferenceLines::CD113_CAPTURE;
+Double_t g_pair_capture_counts = 0;
+Bool_t g_pair_pb_shared = kFALSE;
+
+// The Ge runs' model up to g_hi; above it, the pair's at x - g_pair_offset.
+inline Double_t PairModel(Double_t *x, Double_t *p) {
+  if (x[0] <= g_hi)
+    return InRunModel(x, p);
+  Double_t xp[1] = {x[0] - g_pair_offset};
+  Double_t q[N_Q];
+  for (Int_t k = 0; k < N_Q; k++)
+    q[k] = p[k];
+  q[Q_A] = p[P_A];
+  q[Q_B] = p[P_B];
+  q[Q_BKG] = p[P_BKG];
+  q[Q_BKG_SLOPE] = p[P_BKG_SLOPE];
+  q[Q_BKG_CURV] = p[P_BKG_CURV];
+  q[Q_KA1_A] = p[P_KA1_A];
+  q[Q_KB1_A] = p[P_KB1_A];
+  if (!g_pair_pb_shared) {
+    q[Q_KA2_R] = p[P_KA2_R];
+    q[Q_KB2_R] = p[P_KB2_R];
+  }
+  q[Q_ESC_A] = p[P_ESC_A];
+  q[Q_GE_A] = 0;
+  const Double_t ge_capture = g_capture_meas;
+  g_capture_meas = g_pair_capture_meas;
+  Double_t v = InRunModel(xp, q);
+  g_capture_meas = ge_capture;
+  return v;
+}
+
+// One histogram of both: the Ge runs' bins up to g_hi, then the pair's fit
+// window, shifted up by the window's width (a whole number of bins).
+inline TH1D *PairHistogram(TH1D *h, TH1D *h_pair, const TString &name) {
+  const Int_t n = h->GetNbinsX();
+  const Int_t shift = (Int_t)((g_hi - g_lo) / BIN + 0.5);
+  g_pair_offset = shift * BIN;
+  TH1D *c = new TH1D(name, "", n + shift, h->GetXaxis()->GetXmin(),
+                     h->GetXaxis()->GetXmax() + g_pair_offset);
+  c->SetDirectory(nullptr);
+  for (Int_t b = 1; b <= n; b++) {
+    if (h->GetBinCenter(b) <= g_hi) {
+      c->SetBinContent(b, h->GetBinContent(b));
+      c->SetBinError(b, h->GetBinError(b));
+    }
+    if (h_pair->GetBinCenter(b) >= g_lo && h_pair->GetBinCenter(b) <= g_hi) {
+      c->SetBinContent(b + shift, h_pair->GetBinContent(b));
+      c->SetBinError(b + shift, h_pair->GetBinError(b));
+    }
+  }
+  return c;
+}
+
+// The Pb K-alpha1 peak's offset on a spectrum and the core count it starts
+// at, for a width sigma0.
+inline void StartPb(TH1D *h, Double_t sigma0, Double_t &a0, Double_t &ka1) {
   h->GetXaxis()->SetRangeUser(74.2, 75.6);
   Double_t ka1_mode = h->GetBinCenter(h->GetMaximumBin());
   Double_t ka1_height = h->GetMaximum();
   h->GetXaxis()->SetRange(0, 0);
   Double_t level = h->GetBinContent(h->FindBin(65.0));
-  Double_t a0 = ka1_mode - (ReferenceLines::PB_KA1 - 70.0);
+  a0 = ka1_mode - (ReferenceLines::PB_KA1 - 70.0);
+  ka1 = (ka1_height - level) * TMath::Sqrt(2.0 * TMath::Pi()) * sigma0 / BIN;
+}
+
+// Staged: (1) the scale fixed at the Pb Ka1 peak's offset, ratios fixed, no
+// escapes, the high tail off; (2) the scale released; (3) the ratios,
+// escapes, the width's slope and the high tail released (and Ge's own
+// shape or the curvature in those checks). The caller sets the capture line
+// and the escape tie first; with h_pair, the pair's capture line too, and
+// the fit is the paired one (PairModel), each stage acting on both runs.
+// g_inrun_cov holds the Ge runs' parameters' covariance either way.
+inline TF1 *FitInRun(TH1D *h, const TString &tag, TH1D *h_pair = nullptr) {
+  const Bool_t paired = (h_pair != nullptr);
+  TH1D *data = paired ? PairHistogram(h, h_pair, "pairdata_" + tag) : h;
+  TF1 *f = paired ? new TF1("inrun_" + tag, PairModel, g_lo,
+                            g_hi + g_pair_offset, N_PAIR)
+                  : new TF1("inrun_" + tag, InRunModel, g_lo, g_hi, N_Q);
+  f->SetNpx(paired ? 6000 : 3000);
   const Double_t sigma0 = 0.6;
-  Double_t ka1 =
-      (ka1_height - level) * TMath::Sqrt(2.0 * TMath::Pi()) * sigma0 / BIN;
+  Double_t a0 = 0, ka1 = 0;
+  StartPb(h, sigma0, a0, ka1);
 
   StartInRunShape(f, sigma0);
   StartContinuum(f, h);
@@ -911,32 +1165,94 @@ inline TF1 *FitInRun(TH1D *h, const TString &tag) {
   f->FixParameter(Q_B, 1.0);
   f->FixParameter(Q_KA2_R, 0.6);
   f->FixParameter(Q_KB2_R, 0.3);
-  f->FixParameter(Q_ESC_A, 0.0);
-  h->Fit(f, "QLRN0");
+  // The escapes held at their fraction of the capture line, which the caller
+  // fits first (FitCaptureLine); free (g_escape_fraction < 0), they join at
+  // the third stage.
+  const Bool_t escapes_held = g_escape_fraction >= 0;
+  if (escapes_held && g_capture_counts <= 0)
+    std::cerr << "ERROR: FitInRun " << tag
+              << " holds the escapes to the capture line, but none was fitted"
+              << std::endl;
+  f->FixParameter(Q_ESC_A,
+                  escapes_held ? g_escape_fraction * g_capture_counts : 0.0);
+  Double_t a0_pair = 0, ka1_pair = 0;
+  if (paired) {
+    StartPb(h_pair, sigma0, a0_pair, ka1_pair);
+    StartContinuum(f, h_pair, P_BKG, P_BKG_SLOPE, P_BKG_CURV);
+    f->SetParameter(P_KA1_A, ka1_pair);
+    f->SetParLimits(P_KA1_A, 0, 1e9);
+    f->SetParameter(P_KB1_A, 0.25 * ka1_pair);
+    f->SetParLimits(P_KB1_A, 0, 1e9);
+    f->FixParameter(P_A, a0_pair);
+    f->FixParameter(P_B, 1.0);
+    f->FixParameter(P_KA2_R, 0.6);
+    f->FixParameter(P_KB2_R, 0.3);
+    if (escapes_held && g_pair_capture_counts <= 0)
+      std::cerr << "ERROR: FitInRun " << tag
+                << " holds the pair's escapes, but its capture line was not "
+                   "fitted"
+                << std::endl;
+    f->FixParameter(P_ESC_A, escapes_held
+                                 ? g_escape_fraction * g_pair_capture_counts
+                                 : 0.0);
+  }
+  data->Fit(f, "QLRN0");
 
   f->ReleaseParameter(Q_A);
   f->ReleaseParameter(Q_B);
   f->SetParLimits(Q_A, a0 - 1.0, a0 + 1.0);
   f->SetParLimits(Q_B, 0.97, 1.03);
-  h->Fit(f, "QLRN0");
+  if (paired) {
+    f->ReleaseParameter(P_A);
+    f->ReleaseParameter(P_B);
+    f->SetParLimits(P_A, a0_pair - 1.0, a0_pair + 1.0);
+    f->SetParLimits(P_B, 0.97, 1.03);
+  }
+  data->Fit(f, "QLRN0");
 
-  f->ReleaseParameter(Q_KA2_R);
-  f->SetParLimits(Q_KA2_R, 0.3, 1.2);
+  if (g_pb_ka2_ka1_held >= 0) {
+    f->FixParameter(Q_KA2_R, g_pb_ka2_ka1_held);
+  } else {
+    f->ReleaseParameter(Q_KA2_R);
+    f->SetParLimits(Q_KA2_R, 0.3, 1.2);
+  }
   f->ReleaseParameter(Q_KB2_R);
   f->SetParLimits(Q_KB2_R, 0.1, 0.6);
-  f->ReleaseParameter(Q_ESC_A);
-  f->SetParameter(Q_ESC_A, 0.03 * f->GetParameter(Q_KA1_A));
-  f->SetParLimits(Q_ESC_A, 0, f->GetParameter(Q_KA1_A));
+  if (!escapes_held) {
+    f->ReleaseParameter(Q_ESC_A);
+    f->SetParameter(Q_ESC_A, 0.03 * f->GetParameter(Q_KA1_A));
+    f->SetParLimits(Q_ESC_A, 0, f->GetParameter(Q_KA1_A));
+  }
+  if (paired && !g_pair_pb_shared) {
+    if (g_pb_ka2_ka1_held >= 0) {
+      f->FixParameter(P_KA2_R, g_pb_ka2_ka1_held);
+    } else {
+      f->ReleaseParameter(P_KA2_R);
+      f->SetParLimits(P_KA2_R, 0.3, 1.2);
+    }
+    f->ReleaseParameter(P_KB2_R);
+    f->SetParLimits(P_KB2_R, 0.1, 0.6);
+  }
+  if (paired && !escapes_held) {
+    f->ReleaseParameter(P_ESC_A);
+    f->SetParameter(P_ESC_A, 0.03 * f->GetParameter(P_KA1_A));
+    f->SetParLimits(P_ESC_A, 0, f->GetParameter(P_KA1_A));
+  }
   ReleaseInRunShape(f);
-  h->Fit(f, "QLRN0");
-  TFitResultPtr result = h->Fit(f, "QLRN0MS");
+  data->Fit(f, "QLRN0");
+  TFitResultPtr result = data->Fit(f, "QLRN0MS");
   g_inrun_cov.Zero();
   if (result.Get() != nullptr && result->CovMatrixStatus() > 0) {
-    g_inrun_cov = result->GetCovarianceMatrix();
+    TMatrixDSym full = result->GetCovarianceMatrix();
+    for (Int_t i = 0; i < N_Q; i++)
+      for (Int_t j = 0; j < N_Q; j++)
+        g_inrun_cov(i, j) = full(i, j);
   } else {
     for (Int_t k = 0; k < N_Q; k++)
       g_inrun_cov(k, k) = f->GetParError(k) * f->GetParError(k);
   }
+  if (paired)
+    delete data;
   return f;
 }
 

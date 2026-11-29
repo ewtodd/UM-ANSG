@@ -1408,7 +1408,7 @@ void ReprocessingComparison(const char *stage = "summary", Int_t first = 0,
                             Int_t count = 1) {
   using namespace CdTeReprocessing;
   const TString project_root = Paths::ProjectRootOf(__FILE__);
-  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNG,
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
                                 project_root +
                                     "/plots/cdte/reprocessing_comparison",
                                 project_root + "/root_files", kFALSE);

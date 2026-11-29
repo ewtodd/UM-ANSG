@@ -83,7 +83,7 @@ TH1D *Pseudo(TH1D *data, TF1 *truth, TRandom3 &random, const TString &name) {
 void CdTeTestbed(Int_t truth = 0, Int_t trials = 40) {
   using namespace CdTeTestbedFit;
   const TString project_root = Paths::ProjectRootOf(__FILE__);
-  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNG,
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
                                 project_root + "/plots/testbed/cdte",
                                 project_root + "/root_files");
   PlottingUtils::SetResidualHistPlotsEnabled(kFALSE);

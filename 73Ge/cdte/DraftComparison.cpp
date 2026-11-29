@@ -146,7 +146,7 @@ void RiseCut() {
 
 void DraftComparison() {
   const TString project_root = Paths::ProjectRootOf(__FILE__);
-  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNG,
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
                                 project_root + "/plots/cdte/draft_comparison",
                                 project_root + "/root_files");
   CdTeDraft::AllRuns();

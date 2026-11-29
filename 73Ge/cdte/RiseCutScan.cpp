@@ -29,7 +29,7 @@ const char *const TAIL_NAMES[N_TAILS] = {"tails free", "capture line's tails"};
 void RiseCutScan() {
   using namespace CdTeRiseCut;
   const TString project_root = Paths::ProjectRootOf(__FILE__);
-  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNG,
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
                                 project_root + "/plots/cdte/rise_cut",
                                 project_root + "/root_files");
   PlottingUtils::SetResidualHistPlotsEnabled(kFALSE);

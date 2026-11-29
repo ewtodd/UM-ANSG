@@ -1,6 +1,7 @@
 // The 95.902 keV line's K X-ray escapes in the PSI CdTe beam runs without a
-// Ge target in front of the CdTe, which fix the escape tie of the Ge budget
-// (GeBudget.cpp) by measurement instead of Geant4. The in-run model
+// Ge target in front of the CdTe, which fix the Ge budget's Te K-alpha tie
+// (GeBudget.cpp) by measurement instead of Geant4, and check its Cd K-beta /
+// K-alpha against Geant4's (CdTeAnalysis.hpp says why). The in-run model
 // (CdTeAnalysis.hpp) without the Ge line, the four escape families free: Cd
 // Ka, Cd Kb, Te Ka, Te Kb, each with its sub-lines at fixed relative
 // intensities, at the measured capture line minus the X-ray energies, every
@@ -14,7 +15,10 @@
 // nothing in front of either detector.
 // The Cd Ka escapes (72.73, 72.92 keV) sit under Pb Ka2 (72.80 keV), so with
 // the Pb Ka2/Ka1 ratio free they are not measured; the Kb/Ka ratio comes from
-// fits with Pb Ka2/Ka1 fixed at 0.595 (DDEP) and from the NoPb run.
+// fits with Pb Ka2/Ka1 fixed at 0.595 (DDEP) and from the NoPb run. The
+// fractions of 95.9 are whole-line counts over the capture line's whole count
+// (CdTeAnalysis.hpp, CountsPerCore); the Cd Kb one, rise < 281 ns and per
+// slice with Pb Ka2/Ka1 at 0.595, holds the in-run fit's escapes.
 //
 // Usage: root -b -q 'NoGeEscapes.cpp+' (or 'NoGeEscapes.cpp+(kTRUE)')
 #include "CdTeAnalysis.hpp"
@@ -27,7 +31,10 @@ namespace CdTeNoGe {
 
 using namespace CdTe;
 
-// Escape family yields (counts); the Cd Kb yield is Q_ESC_A.
+// Escape family yields, each family's lines counted whole (CountsPerCore),
+// as the capture line they are divided by (FitCaptureLine); the Cd Kb yield
+// is Q_ESC_A, which the in-run fit holds at its fraction measured here
+// (CdTeAnalysis.hpp, CD_KB_ESCAPE_FRACTION).
 enum { R_CD_KA = N_Q, R_TE_KA, R_TE_KB, R_GE_FIXED_E_A, N_R };
 
 // The parameter holding each escape line's family yield, in
@@ -50,11 +57,12 @@ Double_t EscapeFamily(Double_t x, const Double_t *p, Int_t first, Int_t last) {
   for (Int_t k = first; k <= last; k++)
     v += p[FAMILY_PAR[k]] * GEANT4_SERIES_SHARE[k] *
          Shape(x, e_capture - ReferenceLines::ESCAPE_XRAY_KEV[k], p);
-  return v;
+  return v / CountsPerCore(&p[Q_STEP]);
 }
 
 Double_t FixedEnergyGe(Double_t x, const Double_t *p) {
-  return p[R_GE_FIXED_E_A] * Shape(x, ReferenceLines::GE73_ENSDF, p);
+  return p[R_GE_FIXED_E_A] / CountsPerCore(&p[Q_STEP]) *
+         Shape(x, ReferenceLines::GE73_ENSDF, p);
 }
 
 Double_t NoGeModel(Double_t *x, Double_t *p) {
@@ -263,8 +271,8 @@ EscapeResult RunOne(TH1D *h, const TString &tag, const TString &label,
             << capture.tail[3] << " sigma  chi2/ndf " << std::setprecision(2)
             << capture.chi2 << std::endl;
   EscapeResult r;
-  r.n96 = capture.area;
-  TF1 *f = FitNoGe(h, tag, capture.area, r);
+  r.n96 = capture.counts;
+  TF1 *f = FitNoGe(h, tag, capture.counts, r);
   Print(label, r);
   if (draw)
     DrawNoGe(h, f, "psi_cdte_noge_escapes_" + tag, label);
@@ -312,7 +320,7 @@ void NoGeEscapes(Bool_t free_step = kFALSE) {
   using namespace CdTeNoGe;
   const TString project_root = Paths::ProjectRootOf(__FILE__);
   g_free_step = free_step;
-  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNG,
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
                                 project_root + "/plots/cdte/noge_escapes" +
                                     (free_step ? "/free_step" : ""),
                                 project_root + "/root_files");

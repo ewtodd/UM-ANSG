@@ -220,7 +220,7 @@ Double_t ProfileError(TH1D *h, TF1 *f, Double_t step) {
 void SourceCurvature() {
   using namespace CdTeCurvature;
   const TString project_root = Paths::ProjectRootOf(__FILE__);
-  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNG,
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
                                 project_root + "/plots/cdte/source_curvature",
                                 project_root + "/root_files");
   PlottingUtils::SetResidualHistPlotsEnabled(kFALSE);

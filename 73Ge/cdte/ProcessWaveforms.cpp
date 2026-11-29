@@ -78,7 +78,7 @@ std::vector<TString> RawRuns() {
 void ProcessWaveforms(const char *run = "") {
   using namespace CdTeProcessing;
   const TString project_root = Paths::ProjectRootOf(__FILE__);
-  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNG,
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
                                 project_root + "/plots/cdte/waveforms",
                                 CdTe::FEATURES_DIR);
   PulseHeightProcessor processor(Config(), Filter());

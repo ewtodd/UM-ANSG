@@ -218,7 +218,7 @@ void PlotGhostCheck(const std::vector<TString> &runs, const TString &name,
 void RiseTime() {
   using namespace CdTeRiseTime;
   const TString project_root = Paths::ProjectRootOf(__FILE__);
-  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNG,
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
                                 project_root + "/plots/cdte/rise_gain",
                                 project_root + "/root_files");
   TGaxis::SetMaxDigits(3);

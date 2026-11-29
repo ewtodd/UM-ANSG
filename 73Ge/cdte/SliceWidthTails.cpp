@@ -113,7 +113,7 @@ void DrawAgainstRise(TGraph *graphs[N_CUTS], const TString &y_title,
 void SliceWidthTails(Double_t te_cdkb = CdTe::TE_CDKB) {
   using namespace CdTeSliceWidth;
   const TString project_root = Paths::ProjectRootOf(__FILE__);
-  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNG,
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
                                 project_root + "/plots/cdte/slice_width",
                                 project_root + "/root_files");
   PlottingUtils::SetResidualHistPlotsEnabled(kFALSE);
