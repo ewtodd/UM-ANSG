@@ -1,19 +1,20 @@
 // The CZT event selection, drawn for the dissertation: Filter.cpp's
 // FilterFile cuts applied event by event to a run's full event tree
 // (filtered/<run>.root's bef_tree), which is read and never written.
-//   czt_filter_x_position      every interaction's x in the 01/13 Cd-shield
-//                              10% signal run, on a log axis, with a dashed
-//                              line at each pixel centre;
-//   czt_filter_depth_energy    the same run's interactions in depth and
-//                              energy, below a dashed line the depths the
-//                              selection removes;
+//   czt_filter_depth_energy    the 01/13 Cd-shield 10% signal run's
+//                              interactions in depth and energy, below a
+//                              dashed line the depths the selection removes;
 //   czt_filter_spectra_signal  that run's accepted and rejected events;
 //   czt_filter_spectra_source  the same for the 01/16 Am-241 and Ba-133
 //                              source run;
-//   czt_filter_xy_position_cu10, _zoom  every interaction's y against x in
+//   czt_filter_xy_position_cu10_inset  every interaction's y against x in
 //                              the 01/13 Cu-shield 10% signal run, whose map
 //                              has every pixel, with the pixel outlines:
-//                              the whole detector, and a crystal's corner.
+//                              the whole detector, and as an inset a
+//                              crystal's corner;
+//   czt_gain_sharing_558       the 01/16 graphite-castle run's 558 keV line,
+//                              the line the pixel gains are measured on, in
+//                              single-pixel interactions and in all of them.
 // An energy is the event's energy times its pixel's 558 keV gain where the
 // pixel has one, as FilterFile matches them, before any calibration. It also
 // prints, per run, the share of interactions the M400 places at a pixel
@@ -27,9 +28,8 @@
 #include "PlottingUtils.hpp"
 #include "ProjectPaths.hpp"
 
-#include <TArrayI.h>
+#include <TBox.h>
 #include <TCanvas.h>
-#include <TColor.h>
 #include <TF1.h>
 #include <TFile.h>
 #include <TFitResult.h>
@@ -39,8 +39,8 @@
 #include <TLegend.h>
 #include <TLine.h>
 #include <TMath.h>
+#include <TPad.h>
 #include <TString.h>
-#include <TStyle.h>
 #include <TTree.h>
 
 #include <iomanip>
@@ -56,13 +56,11 @@ const Double_t E_LO_KEV = 40.0;
 const Int_t N_E_BINS = (Int_t)((110.0 - E_LO_KEV) / BIN_KEV);
 const Double_t E_HI_KEV = E_LO_KEV + N_E_BINS * BIN_KEV;
 
-// Position histograms. The map of y against x has coarser bins, which keep
-// the pixel centres visible at a figure's size.
-const Int_t N_X_BINS = 1000;
+// The map of y against x, in bins coarse enough to keep the pixel centres
+// visible at a figure's size.
 const Int_t N_XY_BINS = 500;
 const Double_t X_RANGE_MM = 22.0;
-// The map's close-up: one corner of a crystal, past its outermost pixels,
-// starting just short of -22 mm so the two axes' first labels do not meet.
+// The map's inset: one corner of a crystal, past its outermost pixels.
 const Double_t ZOOM_LO_MM = -21.9, ZOOM_HI_MM = -15.0;
 const Int_t N_Z_BINS = 500;
 const Double_t Z_MAX_MM = 10.0;
@@ -148,7 +146,6 @@ struct CentreCounts {
 };
 
 struct SelectionHists {
-  TH1D *x = nullptr;
   TH2D *xy = nullptr;
   TH2D *depth_energy = nullptr;
   TH1D *accepted = nullptr, *rejected = nullptr;
@@ -191,10 +188,6 @@ SelectionHists FillSelection(const TString &run, const TString &tag) {
 
   const TString spectrum_title = TString::Format(
       ";Uncorrected Energy [keV];Counts / %.0f eV", 1000.0 * BIN_KEV);
-  h.x = new TH1D("x_" + tag,
-                 TString::Format(";X Position [mm];Counts / %.0f #mum",
-                                 1000.0 * 2.0 * X_RANGE_MM / N_X_BINS),
-                 N_X_BINS, -X_RANGE_MM, X_RANGE_MM);
   h.xy = new TH2D("xy_" + tag, ";X Position [mm];Y Position [mm];Counts",
                   N_XY_BINS, -X_RANGE_MM, X_RANGE_MM, N_XY_BINS, -X_RANGE_MM,
                   X_RANGE_MM);
@@ -209,9 +202,9 @@ SelectionHists FillSelection(const TString &run, const TString &tag) {
                           E_LO_KEV, E_HI_KEV);
   h.single_pixel = new TH1D("single_pixel_" + tag, spectrum_title, N_E_BINS,
                             E_LO_KEV, E_HI_KEV);
-  TH1 *hists[7] = {h.x,        h.xy,         h.depth_energy, h.accepted,
-                   h.rejected, h.all_events, h.single_pixel};
-  for (Int_t k = 0; k < 7; k++)
+  TH1 *hists[6] = {h.xy,       h.depth_energy, h.accepted,
+                   h.rejected, h.all_events,   h.single_pixel};
+  for (Int_t k = 0; k < 6; k++)
     hists[k]->SetDirectory(nullptr);
 
   Long64_t previous_event_time = -1;
@@ -246,7 +239,6 @@ SelectionHists FillSelection(const TString &run, const TString &tag) {
       }
     }
 
-    h.x->Fill(x);
     h.xy->Fill(x, y);
     h.all.Add(ix >= 0, iy >= 0);
     if (nInteractions == 1 && z >= Constants::FILTER_DEPTH_MM)
@@ -293,30 +285,6 @@ void FitTitleToMaximum(TVirtualPad *pad, TH1 *frame, Double_t maximum) {
   FigureStyle::FitTitleToLabels(pad, frame, labels);
 }
 
-void DrawXPosition(const SelectionHists &h) {
-  TCanvas *canvas = PlottingUtils::GetConfiguredCanvas(kTRUE);
-  PlottingUtils::ConfigureHistogram(h.x, kBlack);
-  h.x->SetFillStyle(0);
-  h.x->SetMinimum(5.0);
-  h.x->SetMaximum(3.0 * h.x->GetMaximum());
-  h.x->Draw("HIST");
-  canvas->Update();
-  // A line at each pixel centre, about which the selection keeps a band of
-  // PIXEL_ACCEPT_HALFWIDTH_MM, narrower than a bin. Dashed and drawn over the
-  // histogram, whose spike at each centre would otherwise hide it.
-  const Double_t y_lo = h.x->GetMinimum(), y_hi = h.x->GetMaximum();
-  for (size_t i = 0; i < Constants::PIXEL_CENTERS_X_MM.size(); i++) {
-    const Double_t c = Constants::PIXEL_CENTERS_X_MM[i];
-    TLine *centre = new TLine(c, y_lo, c, y_hi);
-    centre->SetLineColor(kRed + 1);
-    centre->SetLineStyle(2);
-    centre->SetLineWidth(PlottingUtils::GetLineWidth());
-    centre->Draw();
-  }
-  PlottingUtils::SaveFigure(canvas, "czt_filter_x_position", "",
-                            PlotSaveOptions::kLOG);
-}
-
 // The colour axis in the x and y axes' sizes, with room for its labels and
 // title.
 void StyleColourAxis(TH2 *h, TCanvas *canvas) {
@@ -356,7 +324,7 @@ Bool_t InReportedRange(Double_t pos, const std::vector<Float_t> &centres) {
   return kFALSE;
 }
 
-// A red line from (x1, y1) to (x2, y2), clipped to the square [lo, hi] the
+// A black line from (x1, y1) to (x2, y2), clipped to the square [lo, hi] the
 // map shows, or nothing if it lies outside.
 void DrawOutline(Double_t x1, Double_t y1, Double_t x2, Double_t y2,
                  Double_t lo, Double_t hi) {
@@ -367,7 +335,7 @@ void DrawOutline(Double_t x1, Double_t y1, Double_t x2, Double_t y2,
   if (x1 > x2 || y1 > y2)
     return;
   TLine *line = new TLine(x1, y1, x2, y2);
-  line->SetLineColor(kRed);
+  line->SetLineColor(kBlack);
   // Twice the standard width, to stay visible over the map in print.
   line->SetLineWidth(2 * PlottingUtils::GetLineWidth());
   line->Draw();
@@ -390,15 +358,22 @@ void DrawPixelOutlines(Double_t lo, Double_t hi) {
     }
 }
 
-// Every interaction's y against its x over the square [lo, hi], on a log
-// colour scale in Cividis, with each pixel's outline in red, so that the
-// interactions placed at pixel centres show in the middle of the pixels. The
-// canvas is shaped so that the frame is square, and the empty bins where
-// the M400 reports positions take the scale's lowest colour.
+// Every interaction's y against its x, on a log colour scale in the default
+// palette, with each pixel's outline in black, so that the interactions
+// placed at pixel centres show in the middle of the pixels: the whole
+// detector in a square frame, with the corner [ZOOM_LO_MM, ZOOM_HI_MM] of the
+// lower-left crystal shown INSET_MAGNIFICATION times larger in place, like a
+// magnifier: the inset sits over that crystal with its lower-left corner on
+// the corner it magnifies. It has no axis labels (the pixel outlines give its
+// scale) and shares the colour scale. The empty bins where the M400 reports
+// positions take the scale's lowest colour.
 const Double_t EMPTY_BIN_LEVEL = 0.5;
+const Double_t INSET_MAGNIFICATION = 3.0;
+const Double_t INSET_LO_MM = ZOOM_LO_MM;
+const Double_t INSET_HI_MM =
+    ZOOM_LO_MM + INSET_MAGNIFICATION * (ZOOM_HI_MM - ZOOM_LO_MM);
 
-void DrawXYPosition(const SelectionHists &h, const TString &name, Double_t lo,
-                    Double_t hi) {
+TH2D *MapToShow(const SelectionHists &h, const TString &name) {
   TH2D *shown = static_cast<TH2D *>(h.xy->Clone(name));
   shown->SetDirectory(nullptr);
   for (Int_t bx = 1; bx <= shown->GetNbinsX(); bx++)
@@ -409,28 +384,84 @@ void DrawXYPosition(const SelectionHists &h, const TString &name, Double_t lo,
           InReportedRange(shown->GetYaxis()->GetBinCenter(by),
                           Constants::PIXEL_CENTERS_Y_MM))
         shown->SetBinContent(bx, by, EMPTY_BIN_LEVEL);
-  // The palette every other figure uses, put back afterwards.
-  TArrayI default_palette = TColor::GetPalette();
+  shown->SetMinimum(EMPTY_BIN_LEVEL);
+  return shown;
+}
+
+// Where value falls, in a pad's NDC, along a frame that shows [lo, hi]
+// between margins low_margin and high_margin.
+Double_t FrameNdc(Double_t value, Double_t lo, Double_t hi, Double_t low_margin,
+                  Double_t high_margin) {
+  return low_margin +
+         (value - lo) / (hi - lo) * (1.0 - low_margin - high_margin);
+}
+
+// A box in the current pad's coordinates, unfilled.
+void DrawBox(Double_t lo, Double_t hi, Style_t style, Width_t width) {
+  TBox *box = new TBox(lo, lo, hi, hi);
+  box->SetFillStyle(0);
+  box->SetLineColor(kBlack);
+  box->SetLineStyle(style);
+  box->SetLineWidth(width);
+  box->Draw();
+}
+
+void DrawXYWithInset(const SelectionHists &h, const TString &name) {
+  TH2D *shown = MapToShow(h, name);
+  TH2D *corner = MapToShow(h, name + "_corner");
   TCanvas *canvas = PlottingUtils::GetConfiguredCanvas(kFALSE);
   canvas->SetCanvasSize(1100, 900);
   canvas->SetGrid(0, 0);
   PlottingUtils::Configure2DHistogram(shown, canvas);
-  gStyle->SetPalette(kCividis);
   canvas->SetLogz(kTRUE);
-  shown->SetMinimum(EMPTY_BIN_LEVEL);
   StyleColourAxis(shown, canvas);
   // Room for labels like -20 and the y title beside them.
   canvas->SetLeftMargin(0.18);
-  shown->GetXaxis()->SetRangeUser(lo, hi);
-  shown->GetYaxis()->SetRangeUser(lo, hi);
+  shown->GetXaxis()->SetRangeUser(-X_RANGE_MM, X_RANGE_MM);
+  shown->GetYaxis()->SetRangeUser(-X_RANGE_MM, X_RANGE_MM);
   shown->Draw("COLZ");
   std::vector<TString> widest_label;
   widest_label.push_back("#minus20");
   FigureStyle::FitTitleToLabels(canvas, shown, widest_label);
   canvas->Update();
-  DrawPixelOutlines(lo, hi);
+  DrawPixelOutlines(-X_RANGE_MM, X_RANGE_MM);
+  const Width_t width = PlottingUtils::GetLineWidth();
+
+  TPad *inset =
+      new TPad(name + "_inset", "",
+               FrameNdc(INSET_LO_MM, -X_RANGE_MM, X_RANGE_MM,
+                        canvas->GetLeftMargin(), canvas->GetRightMargin()),
+               FrameNdc(INSET_LO_MM, -X_RANGE_MM, X_RANGE_MM,
+                        canvas->GetBottomMargin(), canvas->GetTopMargin()),
+               FrameNdc(INSET_HI_MM, -X_RANGE_MM, X_RANGE_MM,
+                        canvas->GetLeftMargin(), canvas->GetRightMargin()),
+               FrameNdc(INSET_HI_MM, -X_RANGE_MM, X_RANGE_MM,
+                        canvas->GetBottomMargin(), canvas->GetTopMargin()));
+  inset->SetFillColor(kWhite);
+  inset->SetFillStyle(1001);
+  inset->SetGrid(0, 0);
+  inset->SetLogz(kTRUE);
+  // No margins, so the magnified frame lands exactly on the map's square.
+  inset->SetMargin(0, 0, 0, 0);
+  inset->Draw();
+  inset->cd();
+  corner->SetMaximum(shown->GetMaximum());
+  corner->SetTitle("");
+  corner->GetXaxis()->SetRangeUser(ZOOM_LO_MM, ZOOM_HI_MM);
+  corner->GetYaxis()->SetRangeUser(ZOOM_LO_MM, ZOOM_HI_MM);
+  TAxis *inset_axes[2] = {corner->GetXaxis(), corner->GetYaxis()};
+  for (Int_t k = 0; k < 2; k++) {
+    inset_axes[k]->SetTitle("");
+    inset_axes[k]->SetLabelSize(0);
+    inset_axes[k]->SetTickLength(0);
+  }
+  corner->Draw("COL");
+  inset->Update();
+  DrawPixelOutlines(ZOOM_LO_MM, ZOOM_HI_MM);
+
+  canvas->cd();
+  DrawBox(INSET_LO_MM, INSET_HI_MM, 1, 2 * width);
   PlottingUtils::SaveFigure(canvas, name, "", PlotSaveOptions::kLINEAR);
-  gStyle->SetPalette(default_palette.GetSize(), default_palette.GetArray());
 }
 
 void DrawDepthEnergy(const SelectionHists &h) {
@@ -651,13 +682,9 @@ void FilterFigure() {
   // no interactions at all.
   const SelectionHists cu_signal =
       FillSelection(Constants::CUSHIELDSIGNAL_10PERCENT_20260113, "cu_signal");
-  if (!signal.x || !source.x || !cu_signal.x)
+  if (!signal.xy || !source.xy || !cu_signal.xy)
     return;
-  DrawXPosition(signal);
-  DrawXYPosition(cu_signal, "czt_filter_xy_position_cu10", -X_RANGE_MM,
-                 X_RANGE_MM);
-  DrawXYPosition(cu_signal, "czt_filter_xy_position_cu10_zoom", ZOOM_LO_MM,
-                 ZOOM_HI_MM);
+  DrawXYWithInset(cu_signal, "czt_filter_xy_position_cu10_inset");
   DrawDepthEnergy(signal);
   DrawSpectra(signal, "czt_filter_spectra_signal", kTRUE);
   DrawSpectra(source, "czt_filter_spectra_source", kFALSE);

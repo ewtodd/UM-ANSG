@@ -35,9 +35,9 @@
 // deposits smeared with the escape lines' measured width: the check that the
 // lines, shares and ratios production holds describe the simulated escapes.
 //
-// Writes results/escape_fractions.result and the dissertation's figures of
-// the 01/15 escapes and of the model on the simulation
-// (plots/czt/figures/czt_escapes_0115, log_czt_escapes_geant4).
+// Writes results/escape_fractions.result, the Geant4 check included, and the
+// dissertation's figure of the 01/15 escapes
+// (plots/czt/figures/czt_escapes_0115).
 //
 // Usage: root -b -q 'CaptureEscapeFraction.cpp+'
 #include "Constants.hpp"
@@ -520,17 +520,6 @@ void PrintFraction(const TString &label, const char *series,
             << " (phase rms " << f.phase_rms << ")" << std::endl;
 }
 
-TGraph *CurveOf(const std::vector<Double_t> &p, Int_t series, Double_t lo,
-                Double_t hi) {
-  const Int_t n_points = 600;
-  TGraph *g = new TGraph(n_points);
-  for (Int_t i = 0; i < n_points; i++) {
-    Double_t x = lo + (hi - lo) * i / (n_points - 1);
-    g->SetPoint(i, x, Escapes(x, p.data(), series));
-  }
-  return g;
-}
-
 // A fit curve as the production fit figures draw theirs (FitFigure.cpp).
 void StyleCurve(TGraph *g, Color_t color, Style_t style) {
   PlottingUtils::ConfigureGraph(g, color);
@@ -693,16 +682,12 @@ const char *const GEANT4_IN_CRYSTAL_DIR = "/root_files/geant4/czt96_surface";
 const Double_t GEANT4_FIT_LO_KEV = 60.0, GEANT4_FIT_HI_KEV = 80.0;
 const Double_t GEANT4_BIN_KEV = 0.25;
 const UInt_t GEANT4_SMEAR_SEED = 20261126;
-// The spectrum's top at this share of the log frame (the legend is beside it).
-const Double_t GEANT4_DATA_SHARE = 0.93;
-const Double_t GE_LINE_KEV = ReferenceLines::GE73_ENSDF;
 
 struct Geant4Fit {
   Bool_t valid = kFALSE;
   Double_t chi2 = 0;
   Int_t ndf = 0;
   Double_t cd_ka_over_kb_apart = 0, cd_ka_over_kb_apart_err = 0;
-  std::vector<Double_t> parameters;
 };
 
 // The run's deposits in every crystal, each moved by a Gaussian of width
@@ -769,118 +754,6 @@ TF1 *FitGeant4Escapes(TH1D *h, Double_t sigma, Bool_t cd_apart) {
   return model;
 }
 
-void DrawGeant4Fit(TH1D *h, const Geant4Fit &fit, Double_t sigma,
-                   const TString &name) {
-  const std::vector<Double_t> &p = fit.parameters;
-  const Double_t lo = GEANT4_FIT_LO_KEV, hi = GEANT4_FIT_HI_KEV;
-  TGraphErrors *points = new TGraphErrors();
-  TGraph *pulls = new TGraph();
-  Double_t data_min = 0, data_max = 0;
-  for (Int_t b = 1; b <= h->GetNbinsX(); b++) {
-    const Double_t x = h->GetBinCenter(b);
-    const Double_t counts = h->GetBinContent(b);
-    const Double_t error = TMath::Sqrt(TMath::Max(counts, 1.0));
-    const Double_t expected = Continuum(x, p.data()) + Escapes(x, p.data(), -1);
-    const Int_t i = points->GetN();
-    points->SetPoint(i, x, counts);
-    points->SetPointError(i, 0.5 * h->GetBinWidth(1), error);
-    pulls->SetPoint(pulls->GetN(), x, (counts - expected) / error);
-    data_min = (i == 0) ? counts : TMath::Min(data_min, counts);
-    data_max = TMath::Max(data_max, counts);
-  }
-
-  const Int_t n_curve = 800;
-  TGraph *total = new TGraph(n_curve);
-  TGraph *continuum = new TGraph(n_curve);
-  for (Int_t i = 0; i < n_curve; i++) {
-    const Double_t x = lo + (hi - lo) * i / (n_curve - 1);
-    total->SetPoint(i, x, Continuum(x, p.data()) + Escapes(x, p.data(), -1));
-    continuum->SetPoint(i, x, Continuum(x, p.data()));
-  }
-  const Int_t n_series = 4;
-  const char *series_labels[n_series] = {
-      "Cd K#alpha escapes", "Cd K#beta escapes", "Te K#alpha escapes",
-      "Te K#beta escapes"};
-  const Int_t series_colors[n_series] = {kMagenta + 1, kAzure + 2, kGreen + 2,
-                                         kOrange + 7};
-  TGraph *series[n_series];
-  for (Int_t s = 0; s < n_series; s++)
-    series[s] = CurveOf(p, s, lo, hi);
-
-  std::cout << "FIGURE " << name << ": Pearson chi2 " << std::fixed
-            << std::setprecision(1) << fit.chi2 << " / " << fit.ndf << " = "
-            << std::setprecision(3) << fit.chi2 / fit.ndf << std::endl;
-  std::vector<TString> labels;
-  labels.push_back(
-      Form("Geant4, captures in the crystal, #sigma = %.0f eV", 1000 * sigma));
-  labels.push_back(Form("Fit, #chi^{2}/ndf = %.3f", fit.chi2 / fit.ndf));
-  labels.push_back("Continuum");
-  for (Int_t s = 0; s < n_series; s++)
-    labels.push_back(series_labels[s]);
-  labels.push_back("^{73}Ge 68.752 keV #gamma ray");
-
-  // Eight entries: the legend beside the plot and its pull panel.
-  const Int_t plot_h = 800, panel_h = 300;
-  TPad *plot = nullptr, *legend_pad = nullptr;
-  TCanvas *canvas = PlottingUtils::GetConfiguredCanvasWithSideLegend(
-      plot, legend_pad, (Int_t)PlottingUtils::LegendWidthPx(labels),
-      plot_h + panel_h);
-  TPad *upper = nullptr, *lower = nullptr;
-  PlottingUtils::SplitPadForPanel(plot, panel_h, upper, lower);
-  upper->cd();
-  TH1D *frame = new TH1D("geant4_escape_frame", "", 100, lo, hi);
-  frame->SetDirectory(nullptr);
-  frame->SetStats(kFALSE);
-  PlottingUtils::ConfigureHistogram(
-      frame, kBlack,
-      Form(";Deposited Energy [keV];Counts / %.0f eV",
-           1000.0 * h->GetBinWidth(1)));
-  frame->GetXaxis()->SetLabelSize(0);
-  frame->GetXaxis()->SetTitleSize(0);
-  frame->Draw("AXIS");
-  // Log only: labels at 1 and 5 x 10^n chosen from the data.
-  const std::vector<TString> y_labels = FigureStyle::ConfigureLogYAxis(
-      frame, upper, 0.5 * data_min, data_max, GEANT4_DATA_SHARE);
-  PlottingUtils::ConfigureGraph(points, kBlack, "");
-  points->SetMarkerStyle(20);
-  points->SetMarkerSize(0.9);
-  StyleCurve(continuum, kGray + 2, 2);
-  for (Int_t s = 0; s < n_series; s++)
-    StyleCurve(series[s], series_colors[s], 1);
-  StyleCurve(total, kRed + 1, 1);
-  TLine *ge = new TLine(GE_LINE_KEV, frame->GetMinimum(), GE_LINE_KEV,
-                        frame->GetMaximum());
-  ge->SetLineColor(kViolet);
-  ge->SetLineStyle(2);
-  ge->SetLineWidth(PlottingUtils::GetLineWidth());
-  ge->Draw();
-  continuum->Draw("L SAME");
-  for (Int_t s = 0; s < n_series; s++)
-    series[s]->Draw("L SAME");
-  total->Draw("L SAME");
-  points->Draw("P SAME");
-
-  TLegend *leg =
-      PlottingUtils::AddSideLegend(plot, legend_pad, (Int_t)labels.size());
-  leg->AddEntry(points, labels[0], "lep");
-  leg->AddEntry(total, labels[1], "l");
-  leg->AddEntry(continuum, labels[2], "l");
-  for (Int_t s = 0; s < n_series; s++)
-    leg->AddEntry(series[s], labels[3 + s], "l");
-  leg->AddEntry(ge, labels[3 + n_series], "l");
-
-  lower->cd();
-  TH1D *pull_frame =
-      FigureStyle::DrawPullPanel(pulls, lo, hi, "Deposited Energy [keV]");
-  pulls->SetMarkerSize(1.1);
-  PlottingUtils::ScaleFigure(plot);
-  // Each title beside its own labels.
-  FigureStyle::FitTitleToLabels(lower, pull_frame,
-                                FigureStyle::PullPanelLabels());
-  FigureStyle::FitTitleToLabels(upper, frame, y_labels);
-  PlottingUtils::SaveFigure(canvas, name, "", PlotSaveOptions::kLOG);
-}
-
 Geant4Fit FitGeant4InCrystal(const TString &project_root, Double_t sigma) {
   Geant4Fit out;
   TH1D *h =
@@ -896,8 +769,6 @@ Geant4Fit FitGeant4InCrystal(const TString &project_root, Double_t sigma) {
   Double_t baker_cousins = 0;
   WindowChi2(h, *tied, GEANT4_FIT_LO_KEV, GEANT4_FIT_HI_KEV, 3, out.chi2,
              out.ndf, baker_cousins);
-  out.parameters.assign(tied->GetParameters(),
-                        tied->GetParameters() + kNParameters);
   TF1 *apart = FitGeant4Escapes(h, sigma, kTRUE);
   const Double_t ka = apart->GetParameter(kCdKalphaYield);
   const Double_t kb = apart->GetParameter(kCdKbetaYield);
@@ -916,7 +787,6 @@ Geant4Fit FitGeant4InCrystal(const TString &project_root, Double_t sigma) {
             << " +/- " << out.cd_ka_over_kb_apart_err << " (held at "
             << CD_KA_OVER_KB << ")" << std::endl;
   out.valid = kTRUE;
-  DrawGeant4Fit(h, out, sigma, "czt_escapes_geant4");
   delete tied;
   delete apart;
   delete h;
