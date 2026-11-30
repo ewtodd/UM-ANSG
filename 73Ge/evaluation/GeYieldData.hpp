@@ -55,6 +55,13 @@ const SourcePoint CHASMAN1965[CHASMAN1965_N] = {
 // energy. Lithium-drifted Ge at liquid-nitrogen temperature (p.590). "The
 // vertical error includes estimated systematic error in interpreting
 // individual spectra" (p.592); nothing is stated as common to the points.
+// Drawn with the published data but left out of the fits: each end point is
+// read off its spectrum by inspection (the arrows of Figs. 1-3), with no
+// defined estimator, edge fit, or simulation. Chasman et al. also use the
+// line's edge but locate it by a defined estimator, the half-maximum (1965)
+// or half-yield (1968) point, and stay in. The "Am241, 49.9 keV" of the
+// calibration (p.590) is a misprint: Fig. 2's 73Ge 53.4 keV and Au K x-ray
+// peaks sit near their true energies, not 16% low.
 const Int_t SATTLER1966_N = 18;
 const SourcePoint SATTLER1966[SATTLER1966_N] = {
     {21.4, 0.149, 0.057, 0.057},  {26.8, 0.175, 0.027, 0.027},
@@ -172,7 +179,16 @@ const SourcePoint COLLAR2021_FEF[COLLAR2021_FEF_N] = {{0.45, 35.3, 3.5, 4.4},
                                                       {0.59, 31.7, 2.3, 2.2},
                                                       {0.75, 30.0, 2.2, 2.2},
                                                       {0.96, 25.1, 1.5, 1.5}};
+// The intercept's published uncertainty, inside each bar.
 const Double_t COLLAR2021_INTERCEPT_ERR_KEV = 0.011;
+// The common uncertainty the fits give the intercept: its whole size. Its
+// six calibration peaks lie at 4-7 keV and the points at 0.15-0.25 keVee, an
+// extrapolation the 11 eV fit error does not cover; the paper attributes the
+// intercept to "the algorithms used for energy determination" and notes that
+// "making this independent term equal to zero would bring the iron-filter
+// data points in Fig. 9 to near-perfect agreement with the photoneutron best
+// fit" (Sec. VI p.8).
+const Double_t COLLAR2021_INTERCEPT_KEV = 0.049;
 
 // The same paper, Sec. IV p.6: the gamma + recoil line in the OSURR data,
 // "68.811 +/- 0.001 keV". Its calibration peaks were assigned "the same

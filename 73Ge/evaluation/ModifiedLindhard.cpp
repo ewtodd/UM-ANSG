@@ -1,4 +1,4 @@
-// Fits of the germanium ionization yield with the Lindhard model and with the
+// Fits of the germanium quenching factor with the Lindhard model and with the
 // excess-ionization ("modified Lindhard") model of Kavner et al.,
 //   E_ee = Q_L(kappa, E_nr) E_nr + eta* W,  W = 2.96 eV,
 // to the measurements in GeYieldData.hpp, with the 255 eV capture recoils
@@ -18,14 +18,30 @@
 // A point-to-point recoil-energy error enters through the model's slope.
 // Asymmetric errors use the side toward the model.
 //
-// Fits: all data and the HPGe data alone, each with the Lindhard model
-// (kappa) and the excess-ionization model (kappa, eta*), correlated and, for
-// comparison with Kavner et al., with every error as uncorrelated. All data
+// Fits: all data and the HPGe data alone, each with the Lindhard model at
+// Lindhard's nominal kappa, the Lindhard model (kappa), and the
+// excess-ionization model (kappa, eta*); and, for the correlated fits, a scan
+// of Kavner et al.'s roll-off energy E_0 with upper limits on it, and a scan
+// of a bias on the capture-line ionizations. The dissertation's table holds
+// the correlated fits, and its ge_roll_off figure the E_0 scan; the fits with
+// every error uncorrelated, as Kavner et al. fit, are printed and written to
+// the result file as a cross-check only, since they let common systematics
+// such as Collar et al.'s calibration intercept act point by point. All data
 // includes Jones and Kraner's 1975 capture point, which Kavner et al. leave
-// out of their fit without giving a reason.
+// out of their fit without giving a reason, and leaves out Sattler et al.
+// (GeYieldData.hpp states why). Kavner et al.'s adaptive subsets are not
+// used: they choose the datasets to drop with one of the two models being
+// compared.
+// The dissertation's significance is an added parameter's distance from its
+// value in the model it extends, over its fitted uncertainty times
+// S = sqrt(chi2/ndf) of that fit when above 1 (the PDG scale factor). The
+// Delta chi2 form, sqrt(Delta chi2) / S, is printed and written beside it.
 //
 // Reads results/recommended_value.result and results/recoil_energy.result;
-// writes results/modified_lindhard.result.
+// writes results/modified_lindhard.result, the dissertation's table
+// (ge_yield_fit_table.tex) and its figures in plots/evaluation: the data
+// (ge_yield_data), the fits (ge_yield_fit_all, ge_yield_fit_hpge) and the
+// E_0 scan (ge_roll_off).
 //
 // Usage: root -b -q 'ModifiedLindhard.cpp+'
 #include "FigureStyle.hpp"
@@ -43,7 +59,9 @@
 #include <TGraph.h>
 #include <TGraphAsymmErrors.h>
 #include <TH1D.h>
+#include <TLatex.h>
 #include <TLegend.h>
+#include <TLine.h>
 #include <TMath.h>
 #include <TPad.h>
 #include <TString.h>
@@ -86,6 +104,9 @@ struct YieldPoint {
   Double_t error_down;
   Double_t recoil_error_kev;
   std::vector<Coupling> couplings;
+  // A capture-line point: tens of eV of recoil ionization measured as a shift
+  // of the 68.75 keV line.
+  Bool_t capture_line;
 };
 
 struct YieldData {
@@ -122,6 +143,7 @@ YieldPoint MakePoint(const TString &dataset, Detector detector,
   point.error_up = error_up;
   point.error_down = error_down;
   point.recoil_error_kev = 0;
+  point.capture_line = kFALSE;
   return point;
 }
 
@@ -146,10 +168,11 @@ Double_t WithoutCommonPart(Double_t error, Double_t common) {
   return TMath::Sqrt(remainder);
 }
 
-Double_t IonizationSlope(Double_t recoil_kev, Double_t kappa, Double_t eta) {
+Double_t IonizationSlope(Double_t recoil_kev, Double_t kappa, Double_t eta,
+                         Double_t roll_off_kev = 0) {
   Double_t step = 1e-4 * recoil_kev;
-  return (IonizationKeV(recoil_kev + step, kappa, eta) -
-          IonizationKeV(recoil_kev - step, kappa, eta)) /
+  return (IonizationKeV(recoil_kev + step, kappa, eta, roll_off_kev) -
+          IonizationKeV(recoil_kev - step, kappa, eta, roll_off_kev)) /
          (2.0 * step);
 }
 
@@ -250,6 +273,7 @@ void AddCaptureLine(YieldData &data, const TString &dataset, Detector detector,
       dataset, detector, gamma.recoil_kev, ionization_kev / gamma.recoil_kev,
       error_kev / gamma.recoil_kev, error_kev / gamma.recoil_kev);
   point.couplings.push_back(MakeCoupling(gamma.nuisance, 0, gamma.error_kev));
+  point.capture_line = kTRUE;
   data.points.push_back(point);
 }
 
@@ -295,7 +319,7 @@ void AddCollar2021IronFilter(YieldData &data) {
         WithoutCommonPart(source.error_up, intercept_percent) / 100.0,
         WithoutCommonPart(source.error_down, intercept_percent) / 100.0);
     point.couplings.push_back(
-        MakeCoupling(intercept_nuisance, 0, COLLAR2021_INTERCEPT_ERR_KEV));
+        MakeCoupling(intercept_nuisance, 0, COLLAR2021_INTERCEPT_KEV));
     data.points.push_back(point);
   }
 }
@@ -341,8 +365,6 @@ void AddBonhomme2022(YieldData &data) {
   }
 }
 
-// chi2 of the selected points; parameters: kappa, eta*, then one pull per
-// nuisance (held at zero when not fitted).
 // A point's residual (measured minus predicted yield), the variance of its
 // own error, and its yield shift per unit of the covariance nuisance.
 struct Residual {
@@ -359,9 +381,11 @@ struct Residual {
 class YieldChi2 {
 public:
   YieldChi2(const std::vector<const YieldPoint *> &points, Int_t n_nuisances,
-            Int_t covariance_nuisance, Bool_t correlated)
+            Int_t covariance_nuisance, Bool_t correlated,
+            Double_t roll_off_kev = 0)
       : points_(points), n_nuisances_(n_nuisances),
-        covariance_nuisance_(covariance_nuisance), correlated_(correlated) {}
+        covariance_nuisance_(covariance_nuisance), correlated_(correlated),
+        roll_off_kev_(roll_off_kev) {}
 
   Residual PointResidual(const YieldPoint &point,
                          const Double_t *parameters) const {
@@ -379,7 +403,8 @@ public:
         ionization_shift_kev += coupling.ionization_kev * pull;
       }
     }
-    Double_t slope = IonizationSlope(true_recoil_kev, kappa, eta);
+    Double_t slope =
+        IonizationSlope(true_recoil_kev, kappa, eta, roll_off_kev_);
     Residual residual;
     residual.shared = 0;
     Double_t common_variance = 0;
@@ -394,7 +419,8 @@ public:
         residual.shared += effect;
     }
     Double_t predicted =
-        (IonizationKeV(true_recoil_kev, kappa, eta) + ionization_shift_kev) /
+        (IonizationKeV(true_recoil_kev, kappa, eta, roll_off_kev_) +
+         ionization_shift_kev) /
         point.recoil_kev;
     Double_t yield_error =
         (predicted > point.yield) ? point.error_up : point.error_down;
@@ -443,6 +469,7 @@ private:
   Int_t n_nuisances_;
   Int_t covariance_nuisance_;
   Bool_t correlated_;
+  Double_t roll_off_kev_;
 };
 
 struct FitConfig {
@@ -471,6 +498,34 @@ struct FitOutcome {
   std::vector<Int_t> dataset_points;
 };
 
+Double_t ScaledSignificance(const FitOutcome &lindhard,
+                            const FitOutcome &excess) {
+  Double_t delta = TMath::Max(lindhard.chi2 - excess.chi2, 0.0);
+  Double_t scale = TMath::Max(1.0, TMath::Sqrt(excess.chi2 / excess.ndf));
+  return TMath::Sqrt(delta) / scale;
+}
+
+// The dissertation's significance: how many standard deviations a model's
+// added parameter lies from its value in the model it extends, with the
+// fitted uncertainty widened by S = sqrt(chi2/ndf) of that fit when above 1
+// (the PDG scale factor). For a parabolic chi2 it equals
+// ScaledSignificance(); it needs no likelihood-ratio argument.
+Double_t ParameterSignificance(Double_t value, Double_t null_value,
+                               Double_t error, const FitOutcome &fit) {
+  Double_t scale = TMath::Max(1.0, TMath::Sqrt(fit.chi2 / fit.ndf));
+  return (value - null_value) / (error * scale);
+}
+
+Double_t KappaSignificance(const FitOutcome &lindhard) {
+  return ParameterSignificance(lindhard.kappa,
+                               GeIonizationModel::NominalKappa(),
+                               lindhard.kappa_err, lindhard);
+}
+
+Double_t EtaSignificance(const FitOutcome &excess) {
+  return ParameterSignificance(excess.eta, 0.0, excess.eta_err, excess);
+}
+
 Bool_t Selected(const YieldPoint &point, const FitConfig &config) {
   if (config.hpge_only && point.detector != kHPGe)
     return kFALSE;
@@ -481,7 +536,8 @@ Bool_t Selected(const YieldPoint &point, const FitConfig &config) {
 }
 
 FitOutcome RunFit(const YieldData &data, const FitConfig &config,
-                  Bool_t excess_ionization) {
+                  Bool_t excess_ionization, Double_t roll_off_kev = 0,
+                  Double_t fixed_kappa = 0) {
   FitOutcome outcome;
   outcome.valid = kFALSE;
   std::vector<const YieldPoint *> points;
@@ -500,7 +556,7 @@ FitOutcome RunFit(const YieldData &data, const FitConfig &config,
   outcome.n_points = (Int_t)points.size();
 
   YieldChi2 chi2(points, n_nuisances, data.covariance_nuisance,
-                 config.correlated);
+                 config.correlated, roll_off_kev);
   ROOT::Math::Functor functor(&chi2, &YieldChi2::Evaluate, 2 + n_nuisances);
   ROOT::Math::Minimizer *minimizer =
       ROOT::Math::Factory::CreateMinimizer("Minuit2", "Migrad");
@@ -509,7 +565,10 @@ FitOutcome RunFit(const YieldData &data, const FitConfig &config,
   minimizer->SetTolerance(1e-4);
   minimizer->SetMaxFunctionCalls(1000000);
   minimizer->SetPrintLevel(0);
-  minimizer->SetLimitedVariable(0, "kappa", 0.157, 0.001, 0.02, 1.0);
+  if (fixed_kappa > 0)
+    minimizer->SetFixedVariable(0, "kappa", fixed_kappa);
+  else
+    minimizer->SetLimitedVariable(0, "kappa", 0.157, 0.001, 0.02, 1.0);
   if (excess_ionization)
     minimizer->SetVariable(1, "eta", 5.0, 0.1);
   else
@@ -530,11 +589,12 @@ FitOutcome RunFit(const YieldData &data, const FitConfig &config,
   const Double_t *best = minimizer->X();
   const Double_t *errors = minimizer->Errors();
   outcome.kappa = best[0];
-  outcome.kappa_err = errors[0];
+  outcome.kappa_err = (fixed_kappa > 0) ? 0 : errors[0];
   outcome.eta = best[1];
   outcome.eta_err = excess_ionization ? errors[1] : 0;
   outcome.chi2 = minimizer->MinValue();
-  outcome.ndf = outcome.n_points - (excess_ionization ? 2 : 1);
+  outcome.ndf = outcome.n_points - (fixed_kappa > 0 ? 0 : 1) -
+                (excess_ionization ? 1 : 0);
   outcome.best.assign(best, best + 2 + n_nuisances);
   for (Int_t k = 0; k < n_nuisances; k++)
     outcome.pulls.push_back(best[2 + k]);
@@ -558,6 +618,338 @@ FitOutcome RunFit(const YieldData &data, const FitConfig &config,
   }
   delete minimizer;
   return outcome;
+}
+
+// Kavner et al.'s roll-off energy E_0, scanned: the excess-ionization fit
+// redone at each fixed E_0, with kappa, eta and every pull free, to see
+// whether the data settle E_0. E_0 = 0 is the constant excess of the fits
+// above. eta is then the excess well above E_0; the excess at the capture
+// recoil is eta (1 - exp(-E_nr / E_0)).
+const Int_t N_ROLL_OFF = 10;
+const Double_t ROLL_OFF_EV[N_ROLL_OFF] = {0,   50,  100, 150, 200,
+                                          255, 300, 400, 500, 1000};
+// Upper limits on E_0 where the chi2 rise over E_0 = 0 reaches these
+// significances, sqrt(rise) / S, with S as in ScaledSignificance().
+const Int_t N_ROLL_OFF_LIMITS = 2;
+const Double_t ROLL_OFF_LIMIT_SIGMA[N_ROLL_OFF_LIMITS] = {1.0, 2.0};
+
+// The figure's finer grid, 0 to ROLL_OFF_FINE_MAX_EV.
+const Double_t ROLL_OFF_FINE_STEP_EV = 20.0;
+const Double_t ROLL_OFF_FINE_MAX_EV = 500.0;
+
+struct RollOffScan {
+  TString label;
+  std::vector<FitOutcome> fits;
+  Double_t limit_ev[N_ROLL_OFF_LIMITS];
+  // The chi2 rise over E_0 = 0 on the figure's grid.
+  std::vector<Double_t> fine_ev;
+  std::vector<Double_t> fine_delta;
+};
+
+// The chi2 rise over E_0 = 0 that a significance corresponds to.
+Double_t RollOffTarget(const FitOutcome &constant, Double_t sigma) {
+  Double_t scale_squared = TMath::Max(1.0, constant.chi2 / constant.ndf);
+  return sigma * sigma * scale_squared;
+}
+
+// The E_0 at which the chi2 rise reaches a significance, by bisection
+// between the grid points around it; -1 if the grid never reaches it.
+Double_t RollOffLimitEv(const YieldData &data, const FitConfig &config,
+                        const RollOffScan &scan, Double_t sigma) {
+  const FitOutcome &constant = scan.fits[0];
+  Double_t target = RollOffTarget(constant, sigma);
+  Int_t i = 1;
+  while (i < N_ROLL_OFF && scan.fits[i].chi2 - constant.chi2 < target)
+    i++;
+  if (i == N_ROLL_OFF)
+    return -1;
+  Double_t low = ROLL_OFF_EV[i - 1], high = ROLL_OFF_EV[i];
+  for (Int_t k = 0; k < 10; k++) {
+    Double_t middle = 0.5 * (low + high);
+    FitOutcome fit = RunFit(data, config, kTRUE, middle / 1000.0);
+    if (fit.chi2 - constant.chi2 < target)
+      low = middle;
+    else
+      high = middle;
+  }
+  return 0.5 * (low + high);
+}
+
+RollOffScan ScanRollOff(const YieldData &data, const FitConfig &config,
+                        const TString &label, Double_t capture_recoil_kev) {
+  RollOffScan scan;
+  scan.label = label;
+  std::cout << std::endl << "Roll-off scan, " << config.title << std::endl;
+  std::cout << "  E0 [eV]   kappa    eta [e-]       excess at "
+            << std::setprecision(1) << 1000.0 * capture_recoil_kev
+            << " eV [e-]   chi2     chi2 - chi2(E0 = 0)   valid" << std::endl;
+  for (Int_t i = 0; i < N_ROLL_OFF; i++) {
+    FitOutcome fit = RunFit(data, config, kTRUE, ROLL_OFF_EV[i] / 1000.0);
+    scan.fits.push_back(fit);
+    Double_t factor =
+        (ROLL_OFF_EV[i] > 0)
+            ? 1.0 - TMath::Exp(-1000.0 * capture_recoil_kev / ROLL_OFF_EV[i])
+            : 1.0;
+    std::cout << "  " << std::setw(7) << std::setprecision(0) << ROLL_OFF_EV[i]
+              << "   " << std::setprecision(4) << fit.kappa << "   "
+              << std::setprecision(1) << std::setw(5) << fit.eta << " +/- "
+              << std::setw(4) << fit.eta_err << "   " << std::setw(5)
+              << fit.eta * factor << " +/- " << std::setw(4)
+              << fit.eta_err * factor << "             " << std::setprecision(2)
+              << std::setw(7) << fit.chi2 << "   " << std::setw(7)
+              << fit.chi2 - scan.fits[0].chi2 << "             "
+              << (fit.valid ? "yes" : "NO") << std::endl;
+  }
+  for (Double_t e0 = 0; e0 <= ROLL_OFF_FINE_MAX_EV + 0.5;
+       e0 += ROLL_OFF_FINE_STEP_EV) {
+    FitOutcome fit = RunFit(data, config, kTRUE, e0 / 1000.0);
+    if (!fit.valid)
+      std::cout << "  E0 " << e0 << " eV: fit NOT CONVERGED" << std::endl;
+    scan.fine_ev.push_back(e0);
+    scan.fine_delta.push_back(fit.chi2 - scan.fits[0].chi2);
+  }
+  for (Int_t l = 0; l < N_ROLL_OFF_LIMITS; l++) {
+    scan.limit_ev[l] =
+        RollOffLimitEv(data, config, scan, ROLL_OFF_LIMIT_SIGMA[l]);
+    std::cout << "  E0 limit at " << std::setprecision(0)
+              << ROLL_OFF_LIMIT_SIGMA[l] << " sigma (chi2 rise "
+              << std::setprecision(2)
+              << RollOffTarget(scan.fits[0], ROLL_OFF_LIMIT_SIGMA[l])
+              << "): " << std::setprecision(0) << scan.limit_ev[l] << " eV"
+              << std::endl;
+  }
+  return scan;
+}
+
+// The excess-ionization fit with kappa held at Lindhard's nominal value and
+// eta free, scanned in E_0 out to 100 keV: with kappa fixed, a large E_0 makes
+// the excess a constant eta W / E_0 added to Q below E_0, which can stand in
+// for a larger kappa, so E_0 -> 0 need not be preferred. Each row's Delta chi2
+// is against Lindhard at the nominal kappa; the best E_0 is found by a golden-
+// section search in log E_0. Printed only.
+void ScanNominalKappaRollOff(const YieldData &data, const FitConfig &config,
+                             const FitOutcome &nominal) {
+  const Double_t kappa = GeIonizationModel::NominalKappa();
+  const Int_t n = 14;
+  const Double_t roll_off_ev[n] = {0,     50,    100,   255,   500,
+                                   1000,  2000,  4000,  7000,  10000,
+                                   20000, 35000, 50000, 100000};
+  std::cout << std::endl
+            << "Nominal-kappa roll-off scan, " << config.title << " (kappa "
+            << std::setprecision(4) << kappa << " fixed; Lindhard chi2 "
+            << std::setprecision(2) << nominal.chi2 << " / " << nominal.ndf
+            << ")" << std::endl;
+  std::cout << "  E0 [eV]     eta [e-]          chi2     Delta chi2 vs "
+               "Lindhard   significance"
+            << std::endl;
+  for (Int_t i = 0; i < n; i++) {
+    FitOutcome fit =
+        RunFit(data, config, kTRUE, roll_off_ev[i] / 1000.0, kappa);
+    std::cout << "  " << std::setw(7) << std::setprecision(0) << roll_off_ev[i]
+              << "   " << std::setprecision(1) << std::setw(6) << fit.eta
+              << " +/- " << std::setw(5) << fit.eta_err << "   "
+              << std::setprecision(2) << std::setw(8) << fit.chi2 << "   "
+              << std::setw(10) << nominal.chi2 - fit.chi2 << "        "
+              << std::setw(6) << ScaledSignificance(nominal, fit)
+              << (fit.valid ? "" : "  (NOT CONVERGED)") << std::endl;
+  }
+  // Golden-section search for the best E_0 in log10(E_0 / eV) from 1 to 5.
+  const Double_t golden = 0.5 * (TMath::Sqrt(5.0) - 1.0);
+  Double_t a = 1.0, b = 5.0;
+  Double_t c = b - golden * (b - a), d = a + golden * (b - a);
+  Double_t fc =
+      RunFit(data, config, kTRUE, TMath::Power(10.0, c) / 1000.0, kappa).chi2;
+  Double_t fd =
+      RunFit(data, config, kTRUE, TMath::Power(10.0, d) / 1000.0, kappa).chi2;
+  for (Int_t k = 0; k < 30; k++) {
+    if (fc < fd) {
+      b = d;
+      d = c;
+      fd = fc;
+      c = b - golden * (b - a);
+      fc = RunFit(data, config, kTRUE, TMath::Power(10.0, c) / 1000.0, kappa)
+               .chi2;
+    } else {
+      a = c;
+      c = d;
+      fc = fd;
+      d = a + golden * (b - a);
+      fd = RunFit(data, config, kTRUE, TMath::Power(10.0, d) / 1000.0, kappa)
+               .chi2;
+    }
+  }
+  Double_t best_ev = TMath::Power(10.0, 0.5 * (a + b));
+  FitOutcome best = RunFit(data, config, kTRUE, best_ev / 1000.0, kappa);
+  FitOutcome constant = RunFit(data, config, kTRUE, 0, kappa);
+  std::cout << "  best E0 " << std::setprecision(0) << best_ev << " eV: eta "
+            << std::setprecision(1) << best.eta << " +/- " << best.eta_err
+            << ", chi2 " << std::setprecision(2) << best.chi2 << " / "
+            << best.ndf - 1 << " (E0 also fit), against E0 = 0 by "
+            << constant.chi2 - best.chi2 << ", against Lindhard by "
+            << nominal.chi2 - best.chi2 << std::endl;
+}
+
+// The data with every capture-line ionization divided by 1 + bias: what the
+// fits see if the measured shift of the 68.75 keV line overstated the
+// recoil's tens of eV of ionization by that fraction, a response no
+// electron-recoil calibration line tests. The point's errors, including its
+// share of the gamma-energy covariance, scale with it. A bias common to every
+// nuclear-recoil measurement would only rescale kappa, so only one specific to
+// the capture lines matters.
+YieldData WithCaptureBias(const YieldData &data, Double_t bias) {
+  YieldData biased = data;
+  Double_t scale = 1.0 / (1.0 + bias);
+  for (size_t i = 0; i < biased.points.size(); i++) {
+    YieldPoint &point = biased.points[i];
+    if (!point.capture_line)
+      continue;
+    point.yield *= scale;
+    point.error_up *= scale;
+    point.error_down *= scale;
+    for (size_t c = 0; c < point.couplings.size(); c++)
+      point.couplings[c].ionization_kev *= scale;
+  }
+  return biased;
+}
+
+Double_t CaptureBiasSignificance(const YieldData &data, const FitConfig &config,
+                                 Double_t bias, FitOutcome &lindhard,
+                                 FitOutcome &excess) {
+  YieldData biased = WithCaptureBias(data, bias);
+  lindhard = RunFit(biased, config, kFALSE);
+  excess = RunFit(biased, config, kTRUE);
+  return EtaSignificance(excess);
+}
+
+// The biases the scan tries, and the significances at which ScanCaptureBias
+// finds the bias where the excess-ionization preference falls to each: by
+// bisection between the grid points around it, -1 if the grid never reaches
+// it.
+const Int_t N_CAPTURE_BIAS = 9;
+const Double_t CAPTURE_BIAS[N_CAPTURE_BIAS] = {0.0, 0.1, 0.2, 0.3, 0.4,
+                                               0.5, 0.7, 1.0, 1.5};
+const Int_t N_BREAK_EVEN = 2;
+const Double_t BREAK_EVEN_SIGMA[N_BREAK_EVEN] = {2.0, 1.0};
+
+struct CaptureBiasScan {
+  Double_t significance[N_CAPTURE_BIAS];
+  Double_t break_even[N_BREAK_EVEN];
+};
+
+CaptureBiasScan ScanCaptureBias(const YieldData &data,
+                                const FitConfig &config) {
+  CaptureBiasScan scan;
+  std::cout << std::endl
+            << "Capture-line bias scan, " << config.title
+            << ": capture-line ionizations divided by 1 + b" << std::endl;
+  std::cout << "  b      Kavner 2024 Q [%]   kappa     eta* [e-]      "
+               "Delta chi2   significance"
+            << std::endl;
+  Double_t kavner_yield = 0;
+  for (size_t i = 0; i < data.points.size(); i++)
+    if (data.points[i].dataset == "Kavner 2024 capture")
+      kavner_yield = data.points[i].yield;
+  for (Int_t i = 0; i < N_CAPTURE_BIAS; i++) {
+    FitOutcome lindhard, excess;
+    scan.significance[i] = CaptureBiasSignificance(
+        data, config, CAPTURE_BIAS[i], lindhard, excess);
+    std::cout << "  " << std::setprecision(2) << CAPTURE_BIAS[i] << "   "
+              << std::setw(8) << std::setprecision(1)
+              << 100.0 * kavner_yield / (1.0 + CAPTURE_BIAS[i])
+              << "            " << std::setprecision(4) << excess.kappa << "   "
+              << std::setprecision(1) << std::setw(5) << excess.eta << " +/- "
+              << std::setw(4) << excess.eta_err << "   " << std::setw(8)
+              << std::setprecision(2) << lindhard.chi2 - excess.chi2 << "   "
+              << std::setw(8) << scan.significance[i]
+              << (lindhard.valid && excess.valid ? "" : "  (NOT CONVERGED)")
+              << std::endl;
+  }
+  for (Int_t l = 0; l < N_BREAK_EVEN; l++) {
+    scan.break_even[l] = -1;
+    Int_t i = 1;
+    while (i < N_CAPTURE_BIAS && scan.significance[i] > BREAK_EVEN_SIGMA[l])
+      i++;
+    if (i < N_CAPTURE_BIAS && scan.significance[0] > BREAK_EVEN_SIGMA[l]) {
+      Double_t low = CAPTURE_BIAS[i - 1], high = CAPTURE_BIAS[i];
+      for (Int_t k = 0; k < 12; k++) {
+        Double_t middle = 0.5 * (low + high);
+        FitOutcome lindhard, excess;
+        if (CaptureBiasSignificance(data, config, middle, lindhard, excess) >
+            BREAK_EVEN_SIGMA[l])
+          low = middle;
+        else
+          high = middle;
+      }
+      scan.break_even[l] = 0.5 * (low + high);
+    }
+    std::cout << "  preference falls to " << std::setprecision(0)
+              << BREAK_EVEN_SIGMA[l] << " sigma at b = " << std::setprecision(3)
+              << scan.break_even[l] << std::endl;
+  }
+  return scan;
+}
+
+// The dissertation's figure of the roll-off scan: the chi2 rise over E_0 = 0
+// against E_0, one curve per data set, with the rises of 1 and 4.
+void DrawRollOffFigure(const std::vector<RollOffScan> &scans,
+                       const TString &output_name) {
+  if (scans.empty())
+    return;
+  TCanvas *canvas = PlottingUtils::GetConfiguredCanvas(kFALSE);
+  Double_t x_hi = ROLL_OFF_FINE_MAX_EV;
+  Double_t y_hi = 0;
+  for (size_t s = 0; s < scans.size(); s++)
+    for (size_t i = 0; i < scans[s].fine_delta.size(); i++)
+      y_hi = TMath::Max(y_hi, scans[s].fine_delta[i]);
+  y_hi = 2.0 * TMath::Ceil(1.1 * y_hi / 2.0);
+  TH1D *frame = new TH1D("roll_off_frame", "", 100, 0.0, x_hi);
+  PlottingUtils::ConfigureHistogram(frame, kBlack,
+                                    ";E_{0} [eV];#Delta#chi^{2}");
+  frame->SetMinimum(0.0);
+  frame->SetMaximum(y_hi);
+  frame->Draw("AXIS");
+
+  const Double_t levels[2] = {1.0, 4.0};
+  const char *const level_labels[2] = {"#Delta#chi^{2} = 1",
+                                       "#Delta#chi^{2} = 4"};
+  for (Int_t l = 0; l < 2; l++) {
+    TLine *line = new TLine(0.0, levels[l], x_hi, levels[l]);
+    line->SetLineColor(kGray + 1);
+    line->SetLineStyle(2);
+    line->SetLineWidth(PlottingUtils::GetLineWidth());
+    line->Draw("SAME");
+    TLatex *label =
+        new TLatex(0.03 * x_hi, levels[l] + 0.02 * y_hi, level_labels[l]);
+    label->SetTextColor(kGray + 2);
+    label->SetTextSize(0.045);
+    label->SetTextAlign(11);
+    label->Draw();
+  }
+
+  const Int_t colors[2] = {kBlack, kRed + 1};
+  const Int_t styles[2] = {1, 7};
+  std::vector<TGraph *> curves;
+  for (size_t s = 0; s < scans.size(); s++) {
+    TGraph *curve = new TGraph((Int_t)scans[s].fine_ev.size());
+    for (size_t i = 0; i < scans[s].fine_ev.size(); i++)
+      curve->SetPoint((Int_t)i, scans[s].fine_ev[i], scans[s].fine_delta[i]);
+    PlottingUtils::ConfigureGraph(curve, colors[s % 2]);
+    curve->SetLineStyle(styles[s % 2]);
+    curve->Draw("L SAME");
+    curves.push_back(curve);
+  }
+  PlottingUtils::ScaleFigure(canvas);
+  // Placed after ScaleFigure(), which widens the margins but leaves a legend
+  // where it is: top left inside the final frame.
+  const Double_t legend_left = canvas->GetLeftMargin() + 0.04;
+  const Double_t legend_top = 1.0 - canvas->GetTopMargin() - 0.04;
+  TLegend *legend = PlottingUtils::AddLegend(legend_left, legend_left + 0.27,
+                                             legend_top - 0.16, legend_top);
+  for (size_t s = 0; s < curves.size(); s++)
+    legend->AddEntry(curves[s], scans[s].label, "l");
+  legend->Draw();
+  PlottingUtils::SaveFigure(canvas, output_name, "", PlotSaveOptions::kLINEAR);
+  delete canvas;
 }
 
 void PrintFit(const YieldData &data, const FitConfig &config,
@@ -585,7 +977,9 @@ void PrintFit(const YieldData &data, const FitConfig &config,
   Double_t delta = lindhard.chi2 - excess.chi2;
   std::cout << "  Delta chi2 " << std::setprecision(1) << delta << " ("
             << TMath::Sqrt(TMath::Max(delta, 0.0))
-            << " sigma for one parameter); eta* error scaled by "
+            << " sigma for one parameter, "
+            << ScaledSignificance(lindhard, excess)
+            << " with the scale factor); eta* error scaled by "
                "sqrt(chi2/ndf) = "
             << std::setprecision(2) << scale << ": +/- "
             << excess.eta_err * scale << std::endl;
@@ -950,199 +1344,28 @@ void DrawYieldDataFigure(const YieldData &data, const FitConfig &config,
   PlottingUtils::SaveFigure(canvas, output_name, "", PlotSaveOptions::kLINEAR);
 }
 
-// A dataset's tension with a best fit: the chi2 of its points plus the
-// constraint terms of the nuisances that act on it alone (so that an offset
-// a dataset's own nuisance absorbs still counts), and the p-value of that
-// chi2 for its number of points.
-void DatasetTension(const YieldData &data, const FitConfig &config,
-                    const FitOutcome &fit, Int_t dataset_index, Double_t &chi2,
-                    Double_t &p) {
-  const TString &dataset = fit.dataset_names[dataset_index];
-  chi2 = fit.dataset_chi2[dataset_index];
-  for (size_t k = 0; k < data.nuisances.size(); k++) {
-    if (!fit.fitted[k])
-      continue;
-    Bool_t acts_here = kFALSE, acts_elsewhere = kFALSE;
-    for (size_t i = 0; i < data.points.size(); i++) {
-      const YieldPoint &point = data.points[i];
-      if (!Selected(point, config))
-        continue;
-      for (size_t c = 0; c < point.couplings.size(); c++) {
-        if (point.couplings[c].nuisance != (Int_t)k)
-          continue;
-        if (point.dataset == dataset)
-          acts_here = kTRUE;
-        else
-          acts_elsewhere = kTRUE;
-      }
-    }
-    if (acts_here && !acts_elsewhere)
-      chi2 += fit.pulls[k] * fit.pulls[k];
-  }
-  p = TMath::Prob(chi2, fit.dataset_points[dataset_index]);
-}
-
-struct AdaptiveOutcome {
-  FitConfig config;
-  FitOutcome fit;
-  std::vector<TString> removed;
-};
-
-// Kavner et al.'s adaptive fit: while the fit's p-value is below 0.05, the
-// dataset in the strongest tension with the best fit (the smallest
-// DatasetTension p-value) is removed and the rest refitted.
-AdaptiveOutcome RunAdaptiveFit(const YieldData &data, const FitConfig &start,
-                               Bool_t excess_ionization) {
-  const Double_t MIN_P = 0.05;
-  AdaptiveOutcome outcome;
-  outcome.config = start;
-  while (kTRUE) {
-    outcome.fit = RunFit(data, outcome.config, excess_ionization);
-    Double_t fit_p = TMath::Prob(outcome.fit.chi2, outcome.fit.ndf);
-    if (fit_p >= MIN_P || outcome.fit.dataset_names.size() <= 1)
-      return outcome;
-    Int_t worst = -1;
-    Double_t worst_p = 2, worst_chi2 = 0;
-    for (size_t d = 0; d < outcome.fit.dataset_names.size(); d++) {
-      Double_t chi2 = 0, p = 0;
-      DatasetTension(data, outcome.config, outcome.fit, (Int_t)d, chi2, p);
-      if (p < worst_p) {
-        worst = (Int_t)d;
-        worst_p = p;
-        worst_chi2 = chi2;
-      }
-    }
-    const TString name = outcome.fit.dataset_names[worst];
-    std::cout << "  fit chi2/ndf " << std::fixed << std::setprecision(3)
-              << outcome.fit.chi2 / outcome.fit.ndf << " (p " << std::scientific
-              << std::setprecision(1) << fit_p << "): remove " << name
-              << ", chi2 " << std::fixed << std::setprecision(1) << worst_chi2
-              << " for " << outcome.fit.dataset_points[worst] << " points (p "
-              << std::scientific << std::setprecision(1) << worst_p << ")"
-              << std::fixed << std::endl;
-    outcome.removed.push_back(name);
-    std::vector<TString> kept;
-    for (size_t d = 0; d < outcome.config.datasets.size(); d++)
-      if (outcome.config.datasets[d] != name)
-        kept.push_back(outcome.config.datasets[d]);
-    outcome.config.datasets = kept;
-  }
-}
-
-TString JoinNames(const std::vector<TString> &names) {
-  TString joined = names.empty() ? TString("none") : TString("");
-  for (size_t n = 0; n < names.size(); n++)
-    joined += (n == 0 ? "" : ", ") + names[n];
-  return joined;
-}
-
-// One row of the dissertation's table: both models on one set of points.
-struct TableRow {
+// One data set's correlated fits of the three nested models: Lindhard with
+// the nominal kappa, Lindhard with kappa free, and excess ionization.
+struct TableSet {
   TString label;
+  FitOutcome nominal;
   FitOutcome lindhard;
   FitOutcome excess;
 };
 
-TableRow MakeTableRow(const TString &label, const FitOutcome &lindhard,
-                      const FitOutcome &excess) {
-  TableRow row;
-  row.label = label;
-  row.lindhard = lindhard;
-  row.excess = excess;
-  return row;
+TableSet MakeTableSet(const TString &label, const FitOutcome &nominal,
+                      const FitOutcome &lindhard, const FitOutcome &excess) {
+  TableSet set;
+  set.label = label;
+  set.nominal = nominal;
+  set.lindhard = lindhard;
+  set.excess = excess;
+  return set;
 }
 
-// A dataset as the table's notes name it.
-TString TableName(const TString &dataset) {
-  if (dataset == "Collar 2021 FeF")
-    return "Collar 2021 iron filter";
-  return dataset;
-}
-
-// The adaptive subset of the excess-ionization model, both models fitted on
-// it (returned as adaptive_row), and the Lindhard model's own adaptive subset.
-void RunAdaptiveFits(const YieldData &data, const FitConfig &config,
-                     std::ofstream &result, TableRow &adaptive_row) {
-  std::cout << std::endl;
-  std::cout << "ADAPTIVE " << config.key
-            << ", excess-ionization model:" << std::endl;
-  AdaptiveOutcome excess = RunAdaptiveFit(data, config, kTRUE);
-  FitConfig subset = excess.config;
-  subset.key = config.key + "_adaptive";
-  subset.title = config.title +
-                 ", excess-ionization adaptive subset "
-                 "(removed: " +
-                 JoinNames(excess.removed) + ")";
-  FitOutcome lindhard_on_subset = RunFit(data, subset, kFALSE);
-  PrintFit(data, subset, lindhard_on_subset, excess.fit);
-  std::vector<TString> removed_names;
-  for (size_t r = 0; r < excess.removed.size(); r++)
-    removed_names.push_back(TableName(excess.removed[r]));
-  adaptive_row =
-      MakeTableRow("Adaptive subset", lindhard_on_subset, excess.fit);
-  adaptive_row.label += " (without " + JoinNames(removed_names) + ")";
-
-  std::cout << std::endl;
-  std::cout << "ADAPTIVE " << config.key << ", Lindhard model:" << std::endl;
-  AdaptiveOutcome lindhard = RunAdaptiveFit(data, config, kFALSE);
-  std::cout << "  Lindhard adaptive subset (removed: "
-            << JoinNames(lindhard.removed) << "): kappa "
-            << std::setprecision(4) << lindhard.fit.kappa << " +/- "
-            << lindhard.fit.kappa_err << ", chi2/ndf " << std::setprecision(3)
-            << lindhard.fit.chi2 / lindhard.fit.ndf << " (p "
-            << std::setprecision(2)
-            << TMath::Prob(lindhard.fit.chi2, lindhard.fit.ndf) << ")"
-            << std::endl;
-  std::cout << "  its pulls beyond 2:";
-  for (size_t k = 0; k < data.nuisances.size(); k++)
-    if (lindhard.fit.fitted[k] && TMath::Abs(lindhard.fit.pulls[k]) > 2)
-      std::cout << " " << data.nuisances[k] << " " << std::setprecision(2)
-                << lindhard.fit.pulls[k];
-  std::cout << std::endl;
-
-  const TString &key = subset.key;
-  result << "# " << key
-         << " removed (excess-ionization model): " << JoinNames(excess.removed)
-         << std::endl;
-  result << "# " << key
-         << " removed (Lindhard model): " << JoinNames(lindhard.removed)
-         << std::endl;
-  result << std::fixed << std::setprecision(5);
-  result << key << "_h1_kappa " << excess.fit.kappa << std::endl;
-  result << key << "_h1_kappa_err " << excess.fit.kappa_err << std::endl;
-  result << std::setprecision(3);
-  result << key << "_h1_eta " << excess.fit.eta << std::endl;
-  result << key << "_h1_eta_err " << excess.fit.eta_err << std::endl;
-  result << std::setprecision(2);
-  result << key << "_h1_chi2 " << excess.fit.chi2 << std::endl;
-  result << key << "_h1_ndf " << excess.fit.ndf << std::endl;
-  result << key << "_h0_chi2 " << lindhard_on_subset.chi2 << std::endl;
-  result << std::setprecision(5);
-  result << key << "_lindhard_kappa " << lindhard.fit.kappa << std::endl;
-  result << key << "_lindhard_kappa_err " << lindhard.fit.kappa_err
-         << std::endl;
-  result << std::setprecision(2);
-  result << key << "_lindhard_chi2 " << lindhard.fit.chi2 << std::endl;
-  result << key << "_lindhard_ndf " << lindhard.fit.ndf << std::endl;
-}
-
-TString TableCells(const TableRow &row) {
-  const FitOutcome &lindhard = row.lindhard;
-  const FitOutcome &excess = row.excess;
-  Double_t delta = lindhard.chi2 - excess.chi2;
-  return Form("%d & $%.4f \\pm %.4f$ & %.3f & $%.4f \\pm %.4f$ & $%.1f \\pm "
-              "%.1f$ & %.3f & %.1f (%.1f$\\sigma$)",
-              excess.n_points, lindhard.kappa, lindhard.kappa_err,
-              lindhard.chi2 / lindhard.ndf, excess.kappa, excess.kappa_err,
-              excess.eta, excess.eta_err, excess.chi2 / excess.ndf, delta,
-              TMath::Sqrt(TMath::Max(delta, 0.0)));
-}
-
-// The dissertation's table of the fits: the correlated fits, then the same
-// data with every error uncorrelated. A row's label goes in the first
-// column, an adaptive subset's left-out datasets in a note for the caption.
-void WriteTable(const TString &path, const std::vector<TableRow> &correlated,
-                const std::vector<TableRow> &uncorrelated) {
+// The dissertation's table of the correlated fits: one row per model, nested
+// in order, and one column group per data set.
+void WriteTable(const TString &path, const std::vector<TableSet> &sets) {
   std::ofstream out(path.Data());
   if (!out) {
     std::cerr << "ERROR: cannot write " << path << std::endl;
@@ -1151,42 +1374,48 @@ void WriteTable(const TString &path, const std::vector<TableRow> &correlated,
   out << "% Written by UM-ANSG 73Ge/evaluation/ModifiedLindhard.cpp; edit "
          "that, not this file."
       << std::endl;
-  out << "% For the caption: N is the number of points; Lindhard fits kappa "
-         "alone, the excess-ionization "
-         "model kappa and eta* (electrons, W = 2.96 eV); Delta chi2 is the "
-         "Lindhard chi2 minus the excess-ionization chi2 on the same points, "
-         "its significance sqrt(Delta chi2). Correlated: each source's common "
-         "uncertainties as shared nuisance parameters, the 68.75 keV gamma "
-         "energy as a covariance. Uncorrelated: every error per point, as "
-         "Kavner et al. fit."
+  out << "% For the caption: rows are the models, each containing the one "
+         "above with one more free parameter: Lindhard with kappa fixed at "
+         "Lindhard's 0.133 Z^(2/3) A^(-1/2) = "
+      << Form("%.4f", GeIonizationModel::NominalKappa())
+      << ", Lindhard with kappa free, and the excess-ionization model, kappa "
+         "and eta* (electrons, W = 2.96 eV). N is the number of points. "
+         "The significance is the row's added parameter (kappa, or eta*) "
+         "minus its value in the row above (0.1573, or 0), over its fitted "
+         "uncertainty times S = sqrt(chi2/ndf) of the row's own fit when "
+         "above 1 (PDG scale factor). Each source's common uncertainties are shared nuisance "
+         "parameters, the 68.75 keV gamma energy a covariance; Collar 2021's "
+         "iron-filter calibration intercept is taken at its full 49 eV. "
+         "Sattler 1966 is not fit (end points read by inspection)."
       << std::endl;
-  for (size_t r = 0; r < correlated.size(); r++)
-    if (correlated[r].label.Contains("("))
-      out << "% " << correlated[r].label << std::endl;
   out << "\\small" << std::endl;
   out << "\\setlength{\\tabcolsep}{4pt}" << std::endl;
-  out << "\\begin{tabular}{@{}lccccccc@{}}" << std::endl;
+  out << "\\begin{tabular}{@{}lcccc@{}}" << std::endl;
   out << "\\toprule" << std::endl;
-  out << " & & \\multicolumn{2}{c}{Lindhard} & "
-         "\\multicolumn{3}{c}{Excess ionization} & \\\\"
+  out << "Model & $\\kappa$ & $\\eta^\\star$ & $\\chi^2/\\mathrm{ndf}$ & "
+         "Significance \\\\"
       << std::endl;
-  out << "\\cmidrule(lr){3-4}\\cmidrule(lr){5-7}" << std::endl;
-  out << "Data & $N$ & $\\kappa$ & $\\chi^2/\\mathrm{ndf}$ & $\\kappa$ & "
-         "$\\eta^\\star$ & $\\chi^2/\\mathrm{ndf}$ & $\\Delta\\chi^2$ \\\\"
-      << std::endl;
-  out << "\\midrule" << std::endl;
-  out << "\\multicolumn{8}{@{}l}{\\textit{Correlated}} \\\\" << std::endl;
-  for (size_t r = 0; r < correlated.size(); r++) {
-    TString label = correlated[r].label;
-    if (label.Contains("("))
-      label = label(0, label.Index(" ("));
-    out << label << " & " << TableCells(correlated[r]) << " \\\\" << std::endl;
+  for (size_t s = 0; s < sets.size(); s++) {
+    const TableSet &set = sets[s];
+    out << "\\midrule" << std::endl;
+    out << "\\multicolumn{5}{@{}l}{\\textit{" << set.label
+        << "} ($N = " << set.excess.n_points << "$)} \\\\" << std::endl;
+    out << Form("\\quad Lindhard, nominal $\\kappa$ & %.4f & --- & %.3f & "
+                "--- \\\\",
+                set.nominal.kappa, set.nominal.chi2 / set.nominal.ndf)
+        << std::endl;
+    out << Form("\\quad Lindhard & $%.4f \\pm %.4f$ & --- & %.3f & ",
+                set.lindhard.kappa, set.lindhard.kappa_err,
+                set.lindhard.chi2 / set.lindhard.ndf)
+        << Form("%.1f$\\sigma$", KappaSignificance(set.lindhard)) << " \\\\"
+        << std::endl;
+    out << Form("\\quad Excess ionization & $%.4f \\pm %.4f$ & $%.1f \\pm "
+                "%.1f$ & %.3f & ",
+                set.excess.kappa, set.excess.kappa_err, set.excess.eta,
+                set.excess.eta_err, set.excess.chi2 / set.excess.ndf)
+        << Form("%.1f$\\sigma$", EtaSignificance(set.excess)) << " \\\\"
+        << std::endl;
   }
-  out << "\\midrule" << std::endl;
-  out << "\\multicolumn{8}{@{}l}{\\textit{Uncorrelated}} \\\\" << std::endl;
-  for (size_t r = 0; r < uncorrelated.size(); r++)
-    out << uncorrelated[r].label << " & " << TableCells(uncorrelated[r])
-        << " \\\\" << std::endl;
   out << "\\bottomrule" << std::endl;
   out << "\\end{tabular}" << std::endl;
   std::cout << "Wrote " << path << std::endl;
@@ -1261,7 +1490,6 @@ void ModifiedLindhard() {
 
   std::vector<TString> nominal;
   nominal.push_back("Chasman 1965");
-  nominal.push_back("Sattler 1966");
   nominal.push_back("Chasman 1967");
   nominal.push_back("Chasman 1968");
   nominal.push_back("Jones 1971");
@@ -1294,38 +1522,94 @@ void ModifiedLindhard() {
   config.title = "HPGe data, every error uncorrelated";
   config.hpge_only = kTRUE;
   configs.push_back(config);
+  FitConfig published = configs[0];
+  published.datasets.push_back("Sattler 1966");
 
   const TString result_path =
       project_root + "/results/modified_lindhard.result";
   std::ofstream result(result_path.Data());
-  result << "# ModifiedLindhard.cpp: Lindhard (h0) and excess-ionization (h1) "
-            "fits of the Ge ionization yield; eta* in electrons"
+  result << "# ModifiedLindhard.cpp: Lindhard at the nominal kappa (h00), "
+            "Lindhard (h0) and excess-ionization (h1) fits of the Ge "
+            "quenching factor; eta* in electrons"
          << std::endl;
-  std::vector<TableRow> correlated_rows, uncorrelated_rows;
+  std::vector<TableSet> table_sets;
+  std::vector<RollOffScan> roll_off_scans;
   for (size_t f = 0; f < configs.size(); f++) {
     FitOutcome lindhard = RunFit(data, configs[f], kFALSE);
     FitOutcome excess = RunFit(data, configs[f], kTRUE);
     PrintFit(data, configs[f], lindhard, excess);
+    // The nominal-kappa fit has free parameters only in the nuisances, so
+    // only the correlated fits run it.
+    FitOutcome nominal;
+    if (configs[f].correlated) {
+      nominal = RunFit(data, configs[f], kFALSE, 0,
+                       GeIonizationModel::NominalKappa());
+      std::cout << "  Lindhard, nominal kappa "
+                << GeIonizationModel::NominalKappa() << ": chi2 "
+                << nominal.chi2 << " / " << nominal.ndf
+                << (nominal.valid ? "" : " (NOT CONVERGED)")
+                << "; kappa free improves chi2 by "
+                << nominal.chi2 - lindhard.chi2 << " ("
+                << ScaledSignificance(nominal, lindhard)
+                << " sigma with the scale factor)" << std::endl;
+    }
     const TString &key = configs[f].key;
     if (key == "all") {
       DrawYieldFigure(data, configs[f], lindhard, excess, "ge_yield_fit_all");
-      DrawYieldDataFigure(data, configs[f], "ge_yield_data");
+      DrawYieldDataFigure(data, published, "ge_yield_data");
     }
     if (key == "hpge")
       DrawYieldFigure(data, configs[f], lindhard, excess, "ge_yield_fit_hpge");
-    TString row_label = configs[f].hpge_only ? "HPGe data" : "All data";
-    TableRow adaptive_row;
-    if (key == "all" || key == "hpge" || key == "all_uncorrelated")
-      RunAdaptiveFits(data, configs[f], result, adaptive_row);
+    RollOffScan roll_off;
+    CaptureBiasScan capture_bias;
     if (configs[f].correlated) {
-      correlated_rows.push_back(MakeTableRow(row_label, lindhard, excess));
-      if (key == "all")
-        correlated_rows.push_back(adaptive_row);
-    } else {
-      uncorrelated_rows.push_back(MakeTableRow(row_label, lindhard, excess));
+      TString row_label = configs[f].hpge_only ? "HPGe data" : "All data";
+      table_sets.push_back(MakeTableSet(row_label, nominal, lindhard, excess));
+      roll_off = ScanRollOff(data, configs[f], row_label, gamma.recoil_kev);
+      roll_off_scans.push_back(roll_off);
+      capture_bias = ScanCaptureBias(data, configs[f]);
+      ScanNominalKappaRollOff(data, configs[f], nominal);
     }
     result << std::fixed << std::setprecision(5);
     result << key << "_points " << excess.n_points << std::endl;
+    if (configs[f].correlated) {
+      result << key << "_h00_kappa_fixed " << nominal.kappa << std::endl;
+      result << std::setprecision(2);
+      result << key << "_h00_chi2 " << nominal.chi2 << std::endl;
+      result << key << "_h00_ndf " << nominal.ndf << std::endl;
+      result << key << "_h00_significance_scaled "
+             << ScaledSignificance(nominal, lindhard) << std::endl;
+      result << std::setprecision(0);
+      for (Int_t l = 0; l < N_ROLL_OFF_LIMITS; l++)
+        result << key << "_e0_limit_" << ROLL_OFF_LIMIT_SIGMA[l] << "sigma_ev "
+               << roll_off.limit_ev[l] << std::endl;
+      for (Int_t l = 0; l < N_BREAK_EVEN; l++)
+        result << key << "_capture_bias_" << std::setprecision(0)
+               << BREAK_EVEN_SIGMA[l] << "sigma " << std::setprecision(3)
+               << capture_bias.break_even[l] << std::endl;
+      // Each break-even bias as the shift of each capture line's sum peak:
+      // the ionization overstated by b / (1 + b) of itself, eV.
+      result << std::setprecision(1);
+      for (Int_t l = 0; l < N_BREAK_EVEN; l++) {
+        Double_t b = capture_bias.break_even[l];
+        if (b < 0)
+          continue;
+        for (size_t i = 0; i < data.points.size(); i++) {
+          const YieldPoint &point = data.points[i];
+          if (!point.capture_line || !Selected(point, configs[f]))
+            continue;
+          TString name = point.dataset;
+          name.ReplaceAll(" ", "_");
+          name.ToLower();
+          Double_t ionization_ev = 1000.0 * point.yield * point.recoil_kev;
+          result << key << "_capture_bias_" << std::setprecision(0)
+                 << BREAK_EVEN_SIGMA[l] << "sigma_shift_ev_" << name << " "
+                 << std::setprecision(1) << ionization_ev * b / (1.0 + b)
+                 << std::endl;
+        }
+      }
+      result << std::setprecision(5);
+    }
     result << key << "_h0_kappa " << lindhard.kappa << std::endl;
     result << key << "_h0_kappa_err " << lindhard.kappa_err << std::endl;
     result << key << "_h1_kappa " << excess.kappa << std::endl;
@@ -1337,11 +1621,22 @@ void ModifiedLindhard() {
     result << key << "_h0_chi2 " << lindhard.chi2 << std::endl;
     result << key << "_h1_chi2 " << excess.chi2 << std::endl;
     result << key << "_h1_ndf " << excess.ndf << std::endl;
+    result << key << "_significance "
+           << TMath::Sqrt(TMath::Max(lindhard.chi2 - excess.chi2, 0.0))
+           << std::endl;
+    result << key << "_significance_scaled "
+           << ScaledSignificance(lindhard, excess) << std::endl;
+    // The dissertation's significances: each added parameter over its
+    // S-widened uncertainty.
+    result << key << "_h0_kappa_sigma " << KappaSignificance(lindhard)
+           << std::endl;
+    result << key << "_h1_eta_sigma " << EtaSignificance(excess) << std::endl;
   }
   std::cout << std::endl;
   std::cout << "Wrote " << result_path << std::endl;
   WriteTable(TString(gSystem->HomeDirectory()) +
                  "/Dissertation/chapters/chapter_ge_recoils/figures/"
                  "ge_yield_fit_table.tex",
-             correlated_rows, uncorrelated_rows);
+             table_sets);
+  DrawRollOffFigure(roll_off_scans, "ge_roll_off");
 }
