@@ -2,8 +2,11 @@
 // for the ionization measured from the 68.75 keV summed peak: the recoil of
 // the two cascades through the 68.75 keV level on current data, beside
 // Jones and Kraner's 254.1 eV; how much of the 68.75 keV level's feeding those
-// cascades explain; and the Lindhard ionization against the measured one,
-// including at the largest recoil kinematics allows.
+// cascades explain; the Lindhard ionization against the measured one,
+// including at the largest recoil kinematics allows; the single gamma ray
+// whose recoil would give Lindhard the measured ionization; and the
+// calibration offset that would close the gap, against the 2024 paper's
+// 71Ge check of its calibration.
 //
 // Reads results/recommended_value.result (RecommendedValue.cpp) for the
 // measured ionization; writes results/recoil_energy.result.
@@ -68,6 +71,16 @@ const Double_t JK_STOPPING_COEFFICIENT_S = 9.59e-15;
 // parameterization of Lewin and Smith, Astropart. Phys. 6, 87 (1996).
 const Double_t LINDHARD_K = 0.157;
 const Double_t GE_Z = 32;
+
+// Kavner and Jovanovic, Phys. Rev. D 110, 083043 (2024), Sec. V: the 71Ge
+// electron-capture line, uniform through the crystal, calibrated on external
+// 57Co and Fe x-ray lines that interact near the surface: 10.370 keV with a
+// combined (fit and calibration) uncertainty of 4.4 eV, against the Ga K
+// binding energy, 10.3671 keV (J. A. Bearden and A. F. Burr, Rev. Mod. Phys.
+// 39, 125 (1967)).
+const Double_t GE71_LINE_KEV = 10.370;
+const Double_t GE71_LINE_ERR_KEV = 0.0044;
+const Double_t GA_K_BINDING_KEV = 10.3671;
 
 // An illustrative recoil mixture: a share of the 68.75 keV decays following
 // other cascades with a lower mean recoil, and a typical HPGe width at 69 keV.
@@ -191,9 +204,13 @@ void RecoilEnergy() {
             << std::setprecision(1) << stopping_time_s << " s" << std::fixed
             << std::endl;
 
-  // Lindhard against the measurement, up to the largest recoil possible:
-  // the whole of S(n) in a single gamma ray.
-  Double_t max_recoil = RecoilEV(SN_KEV);
+  // Lindhard against the measurement, up to the largest recoil an event in
+  // the sum peak can have: every such event emits S(n) - 68.752 keV of gamma
+  // rays before the 68.752 keV one, and the recoil momentum is at most the
+  // sum of their momenta, reached only if all leave in the same direction
+  // before the nucleus moves. (All of S(n) in one gamma ray would go to the
+  // ground state and never reach the sum peak.)
+  Double_t max_recoil = RecoilEV(SN_KEV - GAMMA_68_KEV);
   Double_t needed_recoil = LindhardRecoilForIonizationEV(ionization_ev);
   std::cout << std::endl
             << "Measured ionization (RecommendedValue.cpp): "
@@ -224,6 +241,43 @@ void RecoilEnergy() {
             << " sigma; Lindhard needs " << std::setprecision(0)
             << needed_recoil << " eV of recoil for the measured ionization"
             << std::endl;
+  // The single gamma ray whose recoil would give Lindhard the measured
+  // ionization, against the feeding-weighted primary gamma ray.
+  Double_t needed_gamma_kev =
+      TMath::Sqrt(needed_recoil * 2.0 * GE73_MASS_U * U_KEV / 1000.0);
+  Double_t mean_primary_kev = 0;
+  for (Int_t p = 0; p < N_PATHS; p++)
+    mean_primary_kev += feeding_weight[p] / feeding_sum * PATHS[p].primary_kev;
+  std::cout << "That recoil needs a single " << std::setprecision(0)
+            << needed_gamma_kev << " keV gamma ray, "
+            << needed_gamma_kev - mean_primary_kev
+            << " keV above the feeding-weighted primary (" << mean_primary_kev
+            << " keV) and " << needed_gamma_kev - SN_KEV << " keV above S(n)"
+            << std::endl;
+
+  // A calibration offset between the bulk sum-peak events and the surface
+  // calibration lines: the offset that would bring the 2024 ionization to
+  // Lindhard at the two-path recoil, and how the 71Ge check bears on it. An
+  // additive offset is the same at 10.37 keV; a multiplicative one scales
+  // with energy, so it appears at 10.37 keV reduced by 10.37 / E_sum.
+  Double_t sum_peak_kev = recommended["sum_peak"];
+  Double_t offset_needed_ev =
+      ionization_ev - LindhardQ(mean_total) * mean_total;
+  Double_t offset_multiplicative_at_ge71_ev =
+      offset_needed_ev * GA_K_BINDING_KEV / sum_peak_kev;
+  Double_t ge71_check_ev = 1000.0 * (GE71_LINE_KEV - GA_K_BINDING_KEV);
+  Double_t ge71_check_err_ev = 1000.0 * GE71_LINE_ERR_KEV;
+  Double_t ge71_scaled_ev = ge71_check_ev * sum_peak_kev / GA_K_BINDING_KEV;
+  Double_t ge71_scaled_err_ev =
+      ge71_check_err_ev * sum_peak_kev / GA_K_BINDING_KEV;
+  std::cout << "Offset that brings the 2024 ionization to Lindhard: "
+            << std::setprecision(1) << offset_needed_ev
+            << " eV; as a multiplicative shift it would be "
+            << offset_multiplicative_at_ge71_ev
+            << " eV at 10.37 keV. 71Ge check: " << ge71_check_ev << " +/- "
+            << ge71_check_err_ev << " eV (" << ge71_scaled_ev << " +/- "
+            << ge71_scaled_err_ev << " eV at " << std::setprecision(4)
+            << sum_peak_kev << " keV if multiplicative)" << std::endl;
 
   // The mixture's added width against a typical HPGe peak, both recoils
   // taken at the measured quenching factor.
@@ -256,6 +310,27 @@ void RecoilEnergy() {
   result << "kinematic_max_recoil " << max_recoil << std::endl;
   result << "lindhard_ionization_at_max " << max_lindhard << std::endl;
   result << "lindhard_recoil_needed " << needed_recoil << std::endl;
+  result << "lindhard_sigma_at_max "
+         << (ionization_ev - max_lindhard) / ionization_err_ev << std::endl;
+  result << "quenching_factor_at_max_percent "
+         << 100.0 * ionization_ev / max_recoil << std::endl;
+  result << "quenching_factor_at_max_err_percent "
+         << 100.0 * ionization_err_ev / max_recoil << std::endl;
+  result << "lindhard_quenching_factor_at_max_percent "
+         << 100.0 * LindhardQ(max_recoil) << std::endl;
+  result << "mean_primary_gamma_kev " << mean_primary_kev << std::endl;
+  result << "lindhard_ionization_at_mean_total_ev "
+         << LindhardQ(mean_total) * mean_total << std::endl;
+  result << "lindhard_offset_needed_ev " << offset_needed_ev << std::endl;
+  result << "lindhard_offset_multiplicative_at_ge71_ev "
+         << offset_multiplicative_at_ge71_ev << std::endl;
+  result << "ge71_check_ev " << ge71_check_ev << std::endl;
+  result << "ge71_check_err_ev " << ge71_check_err_ev << std::endl;
+  result << "ge71_check_multiplicative_at_sum_peak_ev " << ge71_scaled_ev
+         << std::endl;
+  result << "ge71_check_multiplicative_at_sum_peak_err_ev "
+         << ge71_scaled_err_ev << std::endl;
+  result << "lindhard_gamma_needed_kev " << needed_gamma_kev << std::endl;
   result << "quenching_factor_percent " << 100.0 * ionization_ev / mean_total
          << std::endl;
   result << "quenching_factor_err_percent "
