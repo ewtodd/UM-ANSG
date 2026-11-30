@@ -6,12 +6,14 @@ ConvertBEF*
 *.csv
 .ipynb_checkpoints
 
-# Results of configurations production does not use, and the testbed's
-# reference fit states, which every testbed run rewrites. The CZT production
-# results and its three partners', the CdTe's and the Si's are tracked; a new
-# one to keep needs `git add -f`.
+# Results of configurations production does not use, and the fit states that
+# every run of the testbed and of the fit benchmark rewrites (the benchmark
+# copies production's in before each fit). The CZT production results and its
+# three partners', the CdTe's and the Si's are tracked; a new one to keep needs
+# `git add -f`.
 results/ge_tau20_*.result
 plots/testbed/injection_*/reference/
+plots/czt/studies/fit_benchmark/
 
 # Links to every fit plot of the CZT production chain, for viewing.
 plots/czt/production/

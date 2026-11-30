@@ -8,6 +8,10 @@
 //   insitu  Method 1's in-situ fit of the 01/13 Cu-shield pair: the signal
 //           and background runs together, started from production's saved
 //           post-cal state (RunBkgGeSim).
+//   insitu_cd10, insitu_cd25
+//           the same for the 01/13 Cd-shield pairs at 10% and 25% power, so
+//           that the four production fits (direct and the three in-situ)
+//           can be timed together.
 // Each fit runs once untimed, where a CUDA build creates its context and
 // loads its kernels, then N_TIMED times. A time is the whole fit call:
 // building the model, minimizing, the errors and drawing the fit's figure,
@@ -50,7 +54,25 @@ namespace {
 const Int_t N_TIMED = 3;
 
 const TString DIRECT_DATE = "20260115";
-const TString INSITU_PAIR = "CuShield10";
+
+// The 01/13 pairs as CalibrateAndFit.cpp's ProcessDay_20260113 names them,
+// and the result key of each; the Cu-shield pair keeps the key "insitu".
+struct InSituPair {
+  const char *tag;
+  const char *key;
+  TString bkg_run;
+  TString sig_run;
+};
+const Int_t N_INSITU_PAIRS = 3;
+const InSituPair INSITU_PAIRS[N_INSITU_PAIRS] = {
+    {"CuShield10", "insitu", Constants::CUSHIELDBACKGROUND_10PERCENT_20260113,
+     Constants::CUSHIELDSIGNAL_10PERCENT_20260113},
+    {"CdShield10", "insitu_cd10",
+     Constants::CDSHIELDBACKGROUND_10PERCENT_20260113,
+     Constants::CDSHIELDSIGNAL_10PERCENT_20260113},
+    {"CdShield25", "insitu_cd25",
+     Constants::CDSHIELDBACKGROUND_25PERCENT_20260113,
+     Constants::CDSHIELDSIGNAL_25PERCENT_20260113}};
 
 TString BackendName() {
 #if defined(AU_ROOFIT_BACKEND_CUDA) && AU_ROOFIT_BACKEND_CUDA
@@ -224,17 +246,19 @@ Timing TimeDirectFit(const TString &project_root, Long64_t &n_window) {
   return timing;
 }
 
-// Method 1's post-cal fit of the Cu-shield pair, as production calls it
+// Method 1's post-cal fit of a 01/13 pair, as production calls it
 // (CalibrateAndFit.cpp), started each time from production's saved state,
 // which the fitter finds beside this macro's own fits.
 Timing TimeInSituFit(const TString &project_root, const TString &bench_dir,
-                     Long64_t &n_sig_window, Long64_t &n_bkg_window) {
+                     const InSituPair &pair, Long64_t &n_sig_window,
+                     Long64_t &n_bkg_window) {
   Timing timing;
-  const TString bkg_run = Constants::CUSHIELDBACKGROUND_10PERCENT_20260113;
-  const TString sig_run = Constants::CUSHIELDSIGNAL_10PERCENT_20260113;
-  const TString bkg_label = bkg_run + "_postcal_" + INSITU_PAIR;
-  const TString sig_label = sig_run + "_postcal_" + INSITU_PAIR;
-  const TString fit_label = "PostCal_" + INSITU_PAIR;
+  const TString pair_tag = pair.tag;
+  const TString bkg_run = pair.bkg_run;
+  const TString sig_run = pair.sig_run;
+  const TString bkg_label = bkg_run + "_postcal_" + pair_tag;
+  const TString sig_label = sig_run + "_postcal_" + pair_tag;
+  const TString fit_label = "PostCal_" + pair_tag;
   const TString production_state = project_root + "/plots/czt/chain/" +
                                    RESULT_TAG + "/fits/" + fit_label + "_" +
                                    sig_label + ".simroofits";
@@ -244,7 +268,7 @@ Timing TimeInSituFit(const TString &project_root, const TString &bench_dir,
   std::vector<Double_t> bkg_events = LoadCalibrated(bkg_run);
   std::vector<Double_t> sig_events = LoadCalibrated(sig_run);
   const Double_t bin_kev =
-      COMB_PERIOD_RAW_KEV * CalibrationSlope("20260113_" + INSITU_PAIR);
+      COMB_PERIOD_RAW_KEV * CalibrationSlope("20260113_" + pair_tag);
   if (!state.ok || bkg_events.empty() || sig_events.empty() || !(bin_kev > 0)) {
     std::cerr << "BENCH-FATAL: no state (" << production_state
               << "), events or calibration for the in-situ fit" << std::endl;
@@ -280,7 +304,7 @@ Timing TimeInSituFit(const TString &project_root, const TString &bench_dir,
     const Bool_t converged = fit.valid && !fit.sig_channel.peaks.empty();
     Record(timing, run, watch, converged,
            converged ? fit.sig_channel.peaks.back().mu : 0.0,
-           converged ? fit.sig_channel.peaks.back().mu_error : 0.0, "insitu");
+           converged ? fit.sig_channel.peaks.back().mu_error : 0.0, pair.key);
   }
   return timing;
 }
@@ -316,10 +340,20 @@ void FitBenchmark() {
   std::cout << "BENCH-CONFIG " << config << ", result tag " << RESULT_TAG
             << ", CPU " << CpuModel() << ", GPU " << GpuModel() << std::endl;
 
-  Long64_t n_direct = 0, n_sig = 0, n_bkg = 0;
+  Long64_t n_direct = 0;
   const Timing direct = TimeDirectFit(project_root, n_direct);
-  const Timing insitu = TimeInSituFit(project_root, bench_dir, n_sig, n_bkg);
-  if (direct.wall.empty() || insitu.wall.empty()) {
+  std::vector<Timing> insitu;
+  Long64_t n_sig[N_INSITU_PAIRS], n_bkg[N_INSITU_PAIRS];
+  Bool_t all_ran = !direct.wall.empty();
+  for (Int_t p = 0; p < N_INSITU_PAIRS; p++) {
+    n_sig[p] = 0;
+    n_bkg[p] = 0;
+    insitu.push_back(TimeInSituFit(project_root, bench_dir, INSITU_PAIRS[p],
+                                   n_sig[p], n_bkg[p]));
+    if (insitu.back().wall.empty())
+      all_ran = kFALSE;
+  }
+  if (!all_ran) {
     std::cerr << "BENCH-FATAL: a fit did not run; no result written"
               << std::endl;
     return;
@@ -340,10 +374,13 @@ void FitBenchmark() {
   out << "cpu_model " << CpuModel() << std::endl;
   out << "gpu_model " << GpuModel() << std::endl;
   out << "direct_events " << n_direct << std::endl;
-  out << "insitu_sig_events " << n_sig << std::endl;
-  out << "insitu_bkg_events " << n_bkg << std::endl;
+  for (Int_t p = 0; p < N_INSITU_PAIRS; p++) {
+    out << INSITU_PAIRS[p].key << "_sig_events " << n_sig[p] << std::endl;
+    out << INSITU_PAIRS[p].key << "_bkg_events " << n_bkg[p] << std::endl;
+  }
   out << std::fixed << std::setprecision(4);
   WriteTiming(out, "direct", direct);
-  WriteTiming(out, "insitu", insitu);
+  for (Int_t p = 0; p < N_INSITU_PAIRS; p++)
+    WriteTiming(out, INSITU_PAIRS[p].key, insitu[p]);
   std::cout << "BENCH wrote " << path << std::endl;
 }
