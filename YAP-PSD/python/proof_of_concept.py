@@ -20,6 +20,12 @@ SOURCE_MAP = {
     "Am-241 & Co-60": "Am241Co60.root",
 }
 
+# The legend labels of the SOURCE_MAP keys, which also name the output files.
+SOURCE_LABELS = {
+    "Am-241 & Cs-137": "^{241}Am & ^{137}Cs",
+    "Am-241 & Co-60": "^{241}Am & ^{60}Co",
+}
+
 TARGET_EFFICIENCY = 0.90
 
 
@@ -72,7 +78,7 @@ def _plot_classified_spectra(features, source_name, method_name, alpha_mask,
     effective_gamma = max(alpha_thresh, gamma_thresh)
     efficiency = (n_alpha + n_gamma) / total * 100
     legend_labels = [
-        f"{source_name}",
+        SOURCE_LABELS[source_name],
         f"#alpha-like (< {effective_alpha:.3f})",
         f"#gamma-like (> {effective_gamma:.3f})",
         f"Efficiency: {efficiency:.1f}%",

@@ -209,6 +209,8 @@ void ComputeAndPlot(const TString output_name, const TString label,
   legend_pad->cd();
 
   TLegend *leg = PlottingUtils::AddLegend(0.0, 0.92, 0.05, 0.92);
+  leg->SetTextSize(Constants::OLD_LEGEND_TEXT_SIZE_PX);
+  leg->SetMargin(Constants::OLD_LEGEND_MARGIN);
   for (Int_t i = 0; i < n_graphs; i++) {
     leg->AddEntry(graphs[i], bin_labels[i], "l");
   }

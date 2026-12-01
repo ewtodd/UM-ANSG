@@ -23,6 +23,12 @@ ANALYSIS_CACHE_DIR = "analysis_cache"
 # AU leaves beside its side legends.
 LEGEND_GAP_PX = 15.0
 
+# The legend style AddLegend() had before AU's 34 px legend font (AU 0435a5e)
+# and its fixed symbol column (AU c671200). The figures drawn before those
+# changes keep it, so that redrawing them changes only their labels.
+OLD_LEGEND_TEXT_SIZE_PX = 30.0
+OLD_LEGEND_MARGIN = 0.25
+
 
 def legend_pad_split(labels, canvas_width_px, widest_plot_split):
     """Where to split a canvas between a plot pad and a legend pad.
@@ -997,8 +1003,10 @@ def _plot_score_histogram(alpha_scores,
     h_gamma.Draw("HIST SAME")
 
     leg = ROOT.PlottingUtils.AddLegend(0.4, 0.6, 0.7, 0.85)
-    leg.AddEntry(h_alpha, f"Am-241 (#alpha)", "f")
-    leg.AddEntry(h_gamma, f"Na-22 (#gamma)", "f")
+    leg.SetTextSize(OLD_LEGEND_TEXT_SIZE_PX)
+    leg.SetMargin(OLD_LEGEND_MARGIN)
+    leg.AddEntry(h_alpha, f"^{{241}}Am (#alpha)", "f")
+    leg.AddEntry(h_gamma, f"^{{22}}Na (#gamma)", "f")
     leg.Draw()
 
     ROOT.PlottingUtils.SaveFigure(
@@ -1143,9 +1151,9 @@ def _plot_sample_waveforms(waveforms_tuple,
             graph.Draw("L SAME")
 
         graphs_alpha.append(graph)
-        leg_alpha.AddEntry(graph, f"Am-241 Waveform {i+1}", "l")
+        leg_alpha.AddEntry(graph, f"^{{241}}Am Waveform {i+1}", "l")
 
-    text = ROOT.PlottingUtils.AddText("(a) Am-241", 0.78, 0.78)
+    text = ROOT.PlottingUtils.AddText("(a) ^{241}Am", 0.78, 0.78)
     text.SetTextSize(35)
 
     ROOT.PlottingUtils.SaveFigure(canvas_alpha,
@@ -1175,9 +1183,9 @@ def _plot_sample_waveforms(waveforms_tuple,
             graph.Draw("L SAME")
 
         graphs_gamma.append(graph)
-        leg_gamma.AddEntry(graph, f"Na-22 Waveform {i+1}", "l")
+        leg_gamma.AddEntry(graph, f"^{{22}}Na Waveform {i+1}", "l")
 
-    text = ROOT.PlottingUtils.AddText("(b) Na-22", 0.78, 0.78)
+    text = ROOT.PlottingUtils.AddText("(b) ^{22}Na", 0.78, 0.78)
     text.SetTextSize(35)
 
     ROOT.PlottingUtils.SaveFigure(canvas_gamma,

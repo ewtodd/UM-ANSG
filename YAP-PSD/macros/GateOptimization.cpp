@@ -414,8 +414,7 @@ void PlotPSDWithFOM(TH1F *hist_alpha, TH1F *hist_gamma,
   leg->AddEntry((TObject *)0, fom_text, "");
   leg->Draw();
 
-  PlottingUtils::SaveFigure(canvas, output_name + "_" + gamma_label + "", "",
-                            PlotSaveOptions::kLOG);
+  PlottingUtils::SaveFigure(canvas, output_name, "", PlotSaveOptions::kLOG);
 
   delete canvas;
 }
@@ -466,7 +465,8 @@ void GateOptimization() {
   if (best_alpha && best_gamma) {
     std::string output_name = "optimal_gates_" +
                               std::to_string(best.short_gate) + "_" +
-                              std::to_string(best.long_gate);
+                              std::to_string(best.long_gate) + "_" +
+                              Constants::NA22_FIGURE_NAME.Data();
     PlotPSDWithFOM(best_alpha, best_gamma, alpha_label, gamma_label, best,
                    "PSP_{CC}", output_name);
   }

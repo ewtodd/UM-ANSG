@@ -155,18 +155,22 @@ void CalculateRawWeightingFunction(const TString alpha_output_name,
   gamma_file->Close();
 }
 
+// With write_to_files false, only redraws the figure: the files are opened
+// read-only and the weighting function is not written back to them.
 void CalculateCleanWeightingFunction(const TString alpha_output_name,
-                                     const TString gamma_output_name) {
+                                     const TString gamma_output_name,
+                                     Bool_t write_to_files = kTRUE) {
+  const TString file_mode = write_to_files ? "UPDATE" : "READ";
   const TString project_root = Paths::ProjectRootOf(__FILE__);
   TString alpha_filename =
       project_root + "/root_files/" + alpha_output_name + ".root";
-  TFile *alpha_file = TFile::Open(alpha_filename, "UPDATE");
+  TFile *alpha_file = TFile::Open(alpha_filename, file_mode);
   TGraph *alpha_average =
       static_cast<TGraph *>(alpha_file->Get("average_waveform"));
 
   TString gamma_filename =
       project_root + "/root_files/" + gamma_output_name + ".root";
-  TFile *gamma_file = TFile::Open(gamma_filename, "UPDATE");
+  TFile *gamma_file = TFile::Open(gamma_filename, file_mode);
   TGraph *gamma_average =
       static_cast<TGraph *>(gamma_file->Get("average_waveform"));
 
@@ -219,17 +223,21 @@ void CalculateCleanWeightingFunction(const TString alpha_output_name,
   alpha_average->GetYaxis()->SetRangeUser(-1.1, 1.1);
 
   TLegend *leg = PlottingUtils::AddLegend(0.5, 0.85, 0.65, 0.85);
-  leg->AddEntry(alpha_average, "f_{#alpha}(t) (Am-241)", "l");
-  leg->AddEntry(gamma_average, "f_{#gamma}(t) (Na-22)", "l");
+  leg->SetTextSize(Constants::OLD_LEGEND_TEXT_SIZE_PX);
+  leg->SetMargin(Constants::OLD_LEGEND_MARGIN);
+  leg->AddEntry(alpha_average, "f_{#alpha}(t) (^{241}Am)", "l");
+  leg->AddEntry(gamma_average, "f_{#gamma}(t) (^{22}Na)", "l");
   leg->AddEntry(wf, "Weighting function p(t)", "l");
 
   PlottingUtils::SaveFigure(canvas, "clean_weighting_function", "",
                             PlotSaveOptions::kLINEAR);
 
-  alpha_file->cd();
-  wf->Write("clean_weighting_function", TObject::kOverwrite);
-  gamma_file->cd();
-  wf->Write("clean_weighting_function", TObject::kOverwrite);
+  if (write_to_files) {
+    alpha_file->cd();
+    wf->Write("clean_weighting_function", TObject::kOverwrite);
+    gamma_file->cd();
+    wf->Write("clean_weighting_function", TObject::kOverwrite);
+  }
   alpha_file->Close();
   gamma_file->Close();
 }
@@ -535,7 +543,8 @@ void PlotBestSIFOM(const SpectralCuts &cuts = CUTS) {
   leg->AddEntry((TObject *)0, fom_text, "");
   leg->Draw();
 
-  PlottingUtils::SaveFigure(canvas, "best_si_fom_" + gamma_label, "",
+  PlottingUtils::SaveFigure(canvas,
+                            "best_si_fom_" + Constants::NA22_FIGURE_NAME, "",
                             PlotSaveOptions::kLOG);
 
   delete fit_alpha;

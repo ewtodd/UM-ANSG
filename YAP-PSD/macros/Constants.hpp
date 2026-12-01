@@ -86,13 +86,23 @@ const std::vector<TString> ALL_FILENAMES = {
 const std::vector<TString> SINGLE_FILENAMES = {AM241_FILENAME, CS137_FILENAME,
                                                NA22_FILENAME, CO60_FILENAME};
 
-const TString AM241_LABEL = "Am-241";
-const TString CS137_LABEL = "Cs-137";
-const TString NA22_LABEL = "Na-22";
-const TString CO60_LABEL = "Co-60";
-const TString AM241_AND_CS137_LABEL = "Am-241 & Cs-137";
-const TString AM241_AND_NA22_LABEL = "Am-241 & Na-22";
-const TString AM241_AND_CO60_LABEL = "Am-241 & Co-60";
+const TString AM241_LABEL = "^{241}Am";
+const TString CS137_LABEL = "^{137}Cs";
+const TString NA22_LABEL = "^{22}Na";
+const TString CO60_LABEL = "^{60}Co";
+const TString AM241_AND_CS137_LABEL = "^{241}Am & ^{137}Cs";
+const TString AM241_AND_NA22_LABEL = "^{241}Am & ^{22}Na";
+const TString AM241_AND_CO60_LABEL = "^{241}Am & ^{60}Co";
+
+// The gamma-ray source in figure file names, which keep the hyphenated form
+// that the TLatex labels no longer use.
+const TString NA22_FIGURE_NAME = "Na-22";
+
+// The legend style AddLegend() had before AU's 34 px legend font (AU 0435a5e)
+// and its fixed symbol column (AU c671200). The figures drawn before those
+// changes keep it, so that redrawing them changes only their labels.
+const Double_t OLD_LEGEND_TEXT_SIZE_PX = 30.0;
+const Double_t OLD_LEGEND_MARGIN = 0.25;
 
 const std::vector<TString> ALL_FORMATTED_LABELS = {
     AM241_LABEL,         CS137_LABEL,           NA22_LABEL,

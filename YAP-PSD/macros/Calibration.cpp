@@ -203,7 +203,7 @@ TF1 *CreateAndSaveCalibration(const CalibrationData &cal_data) {
 // The subplot labels of the light-output spectra, in the order of
 // Constants::ALL_OUTPUT_NAMES; the mixed sources get none.
 const std::vector<TString> LIGHT_OUTPUT_SUBPLOT_LABELS = {
-    "(a) Am-241", "(a) Cs-137", "(b) Na-22", "(b) Co-60", "", "", ""};
+    "(a) ^{241}Am", "(a) ^{137}Cs", "(b) ^{22}Na", "(b) ^{60}Co", "", "", ""};
 
 // Draws one source's light-output spectrum and saves it as
 // log_<input_name>_light_output.
