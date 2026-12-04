@@ -4,16 +4,22 @@
 #include <Math/Factory.h>
 #include <Math/Functor.h>
 #include <Math/Minimizer.h>
+#include <TEllipse.h>
 #include <TF1.h>
 #include <TF2.h>
 #include <TFile.h>
 #include <TFitResult.h>
 #include <TGraphErrors.h>
+#include <TH1F.h>
+#include <TLegend.h>
+#include <TLine.h>
 #include <TMarker.h>
+#include <TPad.h>
 #include <TROOT.h>
 #include <TSpectrum.h>
 #include <TSystem.h>
 #include <TTree.h>
+#include <iomanip>
 #include <vector>
 
 void CalculatePSPvsLO(std::vector<TString> input_names,
@@ -368,55 +374,57 @@ struct FitData {
   Double_t template_32_peak_height;
 };
 
-Double_t CalculateChi2(const Double_t *params, const FitData &data) {
-  Double_t energy_148 = params[0];
-  Double_t energy_32 = params[1];
-  Double_t time_diff = params[2];
+// One template's contribution at a sample: linearly interpolated between the
+// template's samples, its last sample as is, and nothing outside it.
+Double_t TemplateContribution(const Double_t *template_y,
+                              Int_t template_npoints, Double_t exact_index,
+                              Double_t scale) {
+  if (exact_index >= 0 && exact_index < template_npoints - 1) {
+    Int_t idx_low = (Int_t)exact_index;
+    Int_t idx_high = idx_low + 1;
+    Double_t frac = exact_index - idx_low;
 
-  Double_t ph_148 = energy_148 / data.calibration_slope;
+    Double_t interp_val =
+        (1.0 - frac) * template_y[idx_low] + frac * template_y[idx_high];
+    return interp_val * scale;
+  }
+  if (exact_index >= 0 && exact_index < template_npoints)
+    return template_y[(Int_t)exact_index] * scale;
+  return 0.0;
+}
+
+// The two pulse templates at sample j for the parameters (energy of the first
+// pulse, energy of the second, time between them in ns), each scaled to its
+// energy through the calibration. The fit minimizes against their sum.
+void TemplateModelAt(const Double_t *params, const FitData &data, Int_t j,
+                     Double_t &first_pulse, Double_t &second_pulse) {
+  Double_t ph_148 = params[0] / data.calibration_slope;
   Double_t scale_148 = ph_148 / data.template_148_peak_height;
 
-  Double_t ph_32 = energy_32 / data.calibration_slope;
+  Double_t ph_32 = params[1] / data.calibration_slope;
   Double_t scale_32 = ph_32 / data.template_32_peak_height;
 
-  Double_t time_diff_samples_exact = time_diff / 2.0;
+  Double_t time_diff_samples_exact = params[2] / 2.0;
 
+  Double_t exact_index_148 =
+      j - data.candidate_peak_pos + data.template_148_peak_pos;
+  first_pulse = TemplateContribution(data.template_148_y, data.template_npoints,
+                                     exact_index_148, scale_148);
+
+  Double_t peak_32_pos_exact =
+      data.candidate_peak_pos + time_diff_samples_exact;
+  Double_t exact_index_32 = j - peak_32_pos_exact + data.template_32_peak_pos;
+  second_pulse = TemplateContribution(data.template_32_y, data.template_npoints,
+                                      exact_index_32, scale_32);
+}
+
+Double_t CalculateChi2(const Double_t *params, const FitData &data) {
   Double_t chi2 = 0.0;
 
   for (Int_t j = 0; j < data.nsamples; j++) {
-    Double_t template_val = 0.0;
-
-    Double_t exact_index_148 =
-        j - data.candidate_peak_pos + data.template_148_peak_pos;
-
-    if (exact_index_148 >= 0 && exact_index_148 < data.template_npoints - 1) {
-      Int_t idx_low = (Int_t)exact_index_148;
-      Int_t idx_high = idx_low + 1;
-      Double_t frac = exact_index_148 - idx_low;
-
-      Double_t interp_val = (1.0 - frac) * data.template_148_y[idx_low] +
-                            frac * data.template_148_y[idx_high];
-      template_val += interp_val * scale_148;
-    } else if (exact_index_148 >= 0 &&
-               exact_index_148 < data.template_npoints) {
-      template_val += data.template_148_y[(Int_t)exact_index_148] * scale_148;
-    }
-
-    Double_t peak_32_pos_exact =
-        data.candidate_peak_pos + time_diff_samples_exact;
-    Double_t exact_index_32 = j - peak_32_pos_exact + data.template_32_peak_pos;
-
-    if (exact_index_32 >= 0 && exact_index_32 < data.template_npoints - 1) {
-      Int_t idx_low = (Int_t)exact_index_32;
-      Int_t idx_high = idx_low + 1;
-      Double_t frac = exact_index_32 - idx_low;
-
-      Double_t interp_val = (1.0 - frac) * data.template_32_y[idx_low] +
-                            frac * data.template_32_y[idx_high];
-      template_val += interp_val * scale_32;
-    } else if (exact_index_32 >= 0 && exact_index_32 < data.template_npoints) {
-      template_val += data.template_32_y[(Int_t)exact_index_32] * scale_32;
-    }
+    Double_t first_pulse, second_pulse;
+    TemplateModelAt(params, data, j, first_pulse, second_pulse);
+    Double_t template_val = first_pulse + second_pulse;
 
     Double_t diff = (*data.waveform)[j] - template_val;
     chi2 += diff * diff;
@@ -425,34 +433,321 @@ Double_t CalculateChi2(const Double_t *params, const FitData &data) {
   return chi2;
 }
 
+struct DoubleWaveformFit {
+  Double_t energy_148 = 0, energy_32 = 0, time_diff = 0, chi2 = 0;
+  Double_t initial_time_diff = 0;
+  Bool_t success = kFALSE;
+};
+
+// Opens the calibration and template files and fills the templates and
+// calibration slope of a FitData; FitDoubleWaveform() sets the rest for each
+// waveform. The caller closes both files.
+Bool_t LoadFitInputs(FitData &fit_data, TFile *&calib_file,
+                     TF1 *&calibration_function, TFile *&template_file) {
+  TString calibration_filepath = "root_files/calibration_function.root";
+  calib_file = new TFile(calibration_filepath, "READ");
+  calibration_function = static_cast<TF1 *>(calib_file->Get("calibration"));
+
+  TString template_filepath = "root_files/template_waveforms.root";
+  template_file = new TFile(template_filepath, "READ");
+  TGraph *template_graph_148 =
+      static_cast<TGraph *>(template_file->Get("template_148keV"));
+  TGraph *template_graph_32 =
+      static_cast<TGraph *>(template_file->Get("template_32keV"));
+
+  if (!calibration_function || !template_graph_148 || !template_graph_32) {
+    std::cout << "Missing the calibration or a template waveform." << std::endl;
+    return kFALSE;
+  }
+
+  fit_data.template_148_y = template_graph_148->GetY();
+  fit_data.template_32_y = template_graph_32->GetY();
+  fit_data.template_npoints = template_graph_148->GetN();
+  fit_data.template_148_peak_pos =
+      TMath::LocMax(fit_data.template_npoints, template_graph_148->GetY());
+  fit_data.template_32_peak_pos =
+      TMath::LocMax(fit_data.template_npoints, template_graph_32->GetY());
+  fit_data.template_148_peak_height =
+      fit_data.template_148_y[fit_data.template_148_peak_pos];
+  fit_data.template_32_peak_height =
+      fit_data.template_32_y[fit_data.template_32_peak_pos];
+  fit_data.calibration_slope = calibration_function->GetParameter(1);
+  return kTRUE;
+}
+
+ROOT::Math::Minimizer *CreateDoubleWaveformMinimizer() {
+  ROOT::Math::Minimizer *minimizer =
+      ROOT::Math::Factory::CreateMinimizer("Minuit2", "Migrad");
+
+  minimizer->SetMaxFunctionCalls(1000);
+  minimizer->SetMaxIterations(1000);
+  minimizer->SetTolerance(0.01);
+  minimizer->SetPrintLevel(-1);
+  return minimizer;
+}
+
+// Fits the two templates to one waveform, seeded from its largest sample and
+// from the TSpectrum peak positions found when the doubles were selected.
+DoubleWaveformFit
+FitDoubleWaveform(ROOT::Math::Minimizer *minimizer, FitData &fit_data,
+                  TF1 *calibration_function, std::vector<Double_t> &waveform,
+                  Int_t peak1_position, Int_t peak2_position) {
+  DoubleWaveformFit fit;
+  Int_t nsamples = (Int_t)waveform.size();
+
+  Double_t *waveform_ptr = waveform.data();
+  Int_t candidate_peak_pos = TMath::LocMax(nsamples, waveform_ptr);
+  Double_t candidate_peak_height = waveform[candidate_peak_pos];
+
+  Double_t initial_energy_148 =
+      calibration_function->Eval(candidate_peak_height);
+
+  fit.initial_time_diff = TMath::Abs(peak2_position - peak1_position) * 2.0;
+
+  Double_t second_peak_height = 0.0;
+  Int_t second_peak_sample = (Int_t)peak2_position;
+  if (second_peak_sample >= 0 && second_peak_sample < nsamples) {
+    second_peak_height = waveform[second_peak_sample];
+  }
+
+  Double_t initial_energy_32 = calibration_function->Eval(second_peak_height);
+
+  fit_data.waveform = &waveform;
+  fit_data.nsamples = nsamples;
+  fit_data.candidate_peak_pos = candidate_peak_pos;
+
+  ROOT::Math::Functor functor(
+      [&fit_data](const Double_t *params) {
+        return CalculateChi2(params, fit_data);
+      },
+      3);
+
+  minimizer->SetFunction(functor);
+
+  minimizer->SetVariable(0, "energy_148", initial_energy_148, 1);
+  minimizer->SetVariableLimits(0, initial_energy_148 * 0.8,
+                               initial_energy_148 * 1.2);
+
+  minimizer->SetVariable(1, "energy_32", initial_energy_32, 0.01);
+  minimizer->SetVariableLimits(1, 0, initial_energy_32 * 1.4);
+
+  Double_t time_step = 0.01;
+  minimizer->SetVariable(2, "time_diff", fit.initial_time_diff, time_step);
+  minimizer->SetVariableLimits(2, fit.initial_time_diff * 0.95,
+                               fit.initial_time_diff * 1.05);
+
+  fit.success = minimizer->Minimize();
+
+  if (fit.success) {
+    const Double_t *fit_results = minimizer->X();
+    fit.energy_148 = fit_results[0];
+    fit.energy_32 = fit_results[1];
+    fit.time_diff = fit_results[2];
+    fit.chi2 = minimizer->MinValue();
+  }
+  return fit;
+}
+
+// Where AddCornerLegend() puts a legend of n_rows, in the pad's NDC. Text
+// placed under a legend needs this: a TLegend's own NDC corners are only
+// filled in when it is painted.
+Double_t CornerLegendTop(TVirtualPad *pad) {
+  return 1.0 - pad->GetTopMargin() - 0.02;
+}
+
+Double_t CornerLegendBottom(TVirtualPad *pad, Int_t n_rows) {
+  Double_t pad_height_px = pad->GetHNDC() * pad->GetCanvas()->GetWh();
+  return CornerLegendTop(pad) - 50.0 * n_rows / pad_height_px;
+}
+
+// A legend in a top corner of a pad's frame, sized to its labels in
+// AddLegend()'s 34 px font and 50 px rows, in the pad's own NDC.
+TLegend *AddCornerLegend(TVirtualPad *pad, const std::vector<TString> &labels,
+                         Bool_t at_left) {
+  pad->cd();
+  Double_t pad_width_px = pad->GetWNDC() * pad->GetCanvas()->GetWw();
+  Double_t width = PlottingUtils::LegendWidthPx(labels) / pad_width_px;
+  Double_t left = 1.0 - pad->GetRightMargin() - 0.02 - width;
+  if (at_left)
+    left = pad->GetLeftMargin() + 0.02;
+  return PlottingUtils::AddLegend(left, left + width,
+                                  CornerLegendBottom(pad, (Int_t)labels.size()),
+                                  CornerLegendTop(pad));
+}
+
+// The smallest of 1, 2 and 5 times a power of ten that is at least value. A
+// panel spanning 1.1 times it each side, with 505 divisions, labels it, zero
+// and its negative, as AU's pull panels label 5, 0 and -5 inside +-5.5.
+Double_t RoundedLimit(Double_t value) {
+  Double_t power = TMath::Power(10.0, TMath::Floor(TMath::Log10(value)));
+  const Double_t mantissas[3] = {1.0, 2.0, 5.0};
+  for (Int_t m = 0; m < 3; m++) {
+    if (mantissas[m] * power >= value)
+      return mantissas[m] * power;
+  }
+  return 10.0 * power;
+}
+
+// Sets a frame's y title offset so the title sits just clear of its widest
+// tick label, as the 73Ge figures do on both pads of a SplitPadForPanel()
+// figure. ScaleFigure() sizes the text but not the offset, which would
+// otherwise stay the standard canvas's and run into a short panel's labels.
+// Call it after ScaleFigure().
+void FitTitleToLabels(TVirtualPad *pad, TH1 *frame,
+                      const std::vector<TString> &labels) {
+  TAxis *axis = frame->GetYaxis();
+  Double_t pad_width_px = pad->GetAbsWNDC() * pad->GetCanvas()->GetWw();
+  Double_t pad_height_px = pad->GetAbsHNDC() * pad->GetCanvas()->GetWh();
+  Double_t min_px = TMath::Min(pad_width_px, pad_height_px);
+  Double_t label_px = axis->GetLabelSize() * min_px;
+  Double_t title_px = axis->GetTitleSize() * min_px;
+  Double_t widest_px = 0;
+  for (size_t t = 0; t < labels.size(); t++)
+    widest_px = TMath::Max(widest_px,
+                           PlottingUtils::TextWidthPx(labels[t], label_px, 43));
+  Double_t frame_width_px =
+      pad_width_px * (1.0 - pad->GetLeftMargin() - pad->GetRightMargin());
+  Double_t centre_px =
+      axis->GetLabelOffset() * frame_width_px + widest_px + title_px;
+  axis->SetTitleOffset(centre_px / (1.6 * axis->GetTitleSize() * pad_width_px));
+}
+
+// The waveform with the fitted pulses over it and the residual beneath, as
+// in AU's fit figures: the main plot keeps the standard 1200 x 800 frame and
+// the panel is added below it.
+void DrawDoubleWaveformFit(const std::vector<Double_t> &waveform,
+                           const FitData &fit_data,
+                           const DoubleWaveformFit &fit,
+                           const TString &output_name,
+                           const TString &output_subdirectory) {
+  Int_t nsamples = (Int_t)waveform.size();
+  const Double_t params[3] = {fit.energy_148, fit.energy_32, fit.time_diff};
+
+  TGraph *data_graph = new TGraph(nsamples);
+  TGraph *total_graph = new TGraph(nsamples);
+  TGraph *first_graph = new TGraph(nsamples);
+  TGraph *second_graph = new TGraph(nsamples);
+  TGraph *residual_graph = new TGraph(nsamples);
+  Double_t data_max = 0;
+  Double_t residual_max = 0;
+  for (Int_t j = 0; j < nsamples; j++) {
+    Double_t time_ns = j * 2.0;
+    Double_t first_pulse, second_pulse;
+    TemplateModelAt(params, fit_data, j, first_pulse, second_pulse);
+    Double_t total = first_pulse + second_pulse;
+    data_graph->SetPoint(j, time_ns, waveform[j]);
+    total_graph->SetPoint(j, time_ns, total);
+    first_graph->SetPoint(j, time_ns, first_pulse);
+    second_graph->SetPoint(j, time_ns, second_pulse);
+    residual_graph->SetPoint(j, time_ns, waveform[j] - total);
+    data_max = TMath::Max(data_max, waveform[j]);
+    residual_max = TMath::Max(residual_max, TMath::Abs(waveform[j] - total));
+  }
+  const Double_t time_max_ns = nsamples * 2.0;
+
+  const Int_t plot_height_px = 800, panel_height_px = 300;
+  TCanvas *canvas = PlottingUtils::GetConfiguredCanvas(kFALSE);
+  canvas->SetCanvasSize(1200, plot_height_px + panel_height_px);
+  TPad *upper = nullptr;
+  TPad *lower = nullptr;
+  PlottingUtils::SplitPadForPanel(canvas, panel_height_px, upper, lower);
+
+  upper->cd();
+  TH1F *frame =
+      new TH1F(PlottingUtils::GetRandomName(), "", 100, 0, time_max_ns);
+  frame->SetDirectory(nullptr);
+  PlottingUtils::ConfigureHistogram(frame, kBlack,
+                                    ";Time [ns];Amplitude [ADC]");
+  frame->SetMinimum(-0.05 * data_max);
+  frame->SetMaximum(1.45 * data_max);
+  frame->GetXaxis()->SetLabelSize(0);
+  frame->GetXaxis()->SetTitleSize(0);
+  frame->Draw("AXIS");
+
+  PlottingUtils::ConfigureGraph(first_graph, kAzure + 2);
+  first_graph->SetLineStyle(2);
+  PlottingUtils::ConfigureGraph(second_graph, kGreen + 2);
+  second_graph->SetLineStyle(2);
+  PlottingUtils::ConfigureGraph(total_graph, kRed + 1);
+  PlottingUtils::ConfigureGraph(data_graph, kBlack);
+  data_graph->SetMarkerStyle(20);
+  data_graph->SetMarkerSize(0.8);
+  first_graph->Draw("L SAME");
+  second_graph->Draw("L SAME");
+  data_graph->Draw("P SAME");
+  total_graph->Draw("L SAME");
+
+  std::vector<TString> labels;
+  labels.push_back("Waveform");
+  labels.push_back("Fit, sum of the two templates");
+  labels.push_back("4^{+} #rightarrow 2^{-} pulse");
+  labels.push_back("2^{-} #rightarrow 1^{+} pulse");
+  TLegend *legend = AddCornerLegend(upper, labels, kFALSE);
+  legend->AddEntry(data_graph, labels[0], "p");
+  legend->AddEntry(total_graph, labels[1], "l");
+  legend->AddEntry(first_graph, labels[2], "l");
+  legend->AddEntry(second_graph, labels[3], "l");
+
+  Double_t text_x = 1.0 - upper->GetRightMargin() - 0.02;
+  Double_t text_y = CornerLegendBottom(upper, (Int_t)labels.size()) - 0.03;
+  Double_t line_step = 50.0 / plot_height_px;
+  PlottingUtils::AddText(Form("E_{1} = %.1f keVee, E_{2} = %.1f keVee",
+                              fit.energy_148, fit.energy_32),
+                         text_x, text_y);
+  PlottingUtils::AddText(Form("#Deltat = %.1f ns", fit.time_diff), text_x,
+                         text_y - line_step);
+
+  lower->cd();
+  TH1F *panel_frame =
+      new TH1F(PlottingUtils::GetRandomName(), "", 100, 0, time_max_ns);
+  panel_frame->SetDirectory(nullptr);
+  PlottingUtils::ConfigureHistogram(panel_frame, kBlack,
+                                    ";Time [ns];#delta [ADC]");
+  Double_t panel_limit = RoundedLimit(1.1 * TMath::Max(residual_max, 1.0));
+  panel_frame->SetMinimum(-1.1 * panel_limit);
+  panel_frame->SetMaximum(1.1 * panel_limit);
+  panel_frame->GetYaxis()->SetNdivisions(505);
+  panel_frame->GetYaxis()->CenterTitle(kTRUE);
+  panel_frame->Draw("AXIS");
+  TLine *zero_line = new TLine(0, 0, time_max_ns, 0);
+  zero_line->SetLineStyle(2);
+  zero_line->SetLineWidth(PlottingUtils::GetLineWidth());
+  zero_line->Draw();
+  PlottingUtils::ConfigureGraph(residual_graph, kAzure);
+  residual_graph->Draw("L SAME");
+
+  PlottingUtils::ScaleFigure(canvas, 1200, plot_height_px);
+  std::vector<TString> panel_labels;
+  panel_labels.push_back(Form("#minus%g", panel_limit));
+  FitTitleToLabels(lower, panel_frame, panel_labels);
+  std::vector<TString> plot_labels;
+  plot_labels.push_back(Form("%.0f", frame->GetMaximum()));
+  FitTitleToLabels(upper, frame, plot_labels);
+  PlottingUtils::SaveFigure(canvas, output_name, output_subdirectory,
+                            PlotSaveOptions::kLINEAR);
+
+  delete canvas;
+  delete frame;
+  delete panel_frame;
+  delete data_graph;
+  delete total_graph;
+  delete first_graph;
+  delete second_graph;
+  delete residual_graph;
+}
+
 void FitDoubleWaveforms(const TString &input_name = "double_waveforms.root",
                         const TString &output_name = "fitted_doubles.root",
                         Bool_t reprocess = kFALSE) {
   if (!reprocess)
     return;
 
-  TString calibration_filepath = "root_files/calibration_function.root";
-  TFile *calib_file = new TFile(calibration_filepath, "READ");
-  TF1 *calibration_function =
-      static_cast<TF1 *>(calib_file->Get("calibration"));
-
-  Double_t calibration_slope = calibration_function->GetParameter(1);
-
-  TString template_filepath = "root_files/template_waveforms.root";
-  TFile *template_file = new TFile(template_filepath, "READ");
-  TGraph *template_graph_148 =
-      static_cast<TGraph *>(template_file->Get("template_148keV"));
-  TGraph *template_graph_32 =
-      static_cast<TGraph *>(template_file->Get("template_32keV"));
-
-  Double_t *template_148_y = template_graph_148->GetY();
-  Double_t *template_32_y = template_graph_32->GetY();
-  Int_t template_npoints = template_graph_148->GetN();
-
-  Int_t template_148_peak_pos = TMath::LocMax(template_npoints, template_148_y);
-  Int_t template_32_peak_pos = TMath::LocMax(template_npoints, template_32_y);
-  Double_t template_148_peak_height = template_148_y[template_148_peak_pos];
-  Double_t template_32_peak_height = template_32_y[template_32_peak_pos];
+  FitData fit_data;
+  TFile *calib_file = nullptr;
+  TFile *template_file = nullptr;
+  TF1 *calibration_function = nullptr;
+  if (!LoadFitInputs(fit_data, calib_file, calibration_function, template_file))
+    return;
 
   TString input_filepath = "root_files/" + input_name;
   TFile *input = new TFile(input_filepath, "READ");
@@ -460,7 +755,7 @@ void FitDoubleWaveforms(const TString &input_name = "double_waveforms.root",
 
   TArrayF *samples = nullptr;
   Float_t light_output, psp;
-  Int_t peak1_position, peak2_position; // Add these branch addresses
+  Int_t peak1_position, peak2_position;
   features_tree->SetBranchAddress("Samples", &samples);
   features_tree->SetBranchAddress("light_output", &light_output);
   features_tree->SetBranchAddress("psp", &psp);
@@ -481,217 +776,49 @@ void FitDoubleWaveforms(const TString &input_name = "double_waveforms.root",
   output_tree->Branch("chi2", &chi2, "chi2/F");
 
   Int_t feature_tree_entries = features_tree->GetEntries();
-  Int_t num_entries =
-      TMath::Min(1000000, feature_tree_entries); // Back to processing all
+  Int_t num_entries = TMath::Min(1000000, feature_tree_entries);
   Int_t plot_count = TMath::Min(100, num_entries);
 
   std::cout << "Fitting " << num_entries << " candidate waveforms..."
             << std::endl;
 
-  ROOT::Math::Minimizer *minimizer =
-      ROOT::Math::Factory::CreateMinimizer("Minuit2", "Migrad");
+  ROOT::Math::Minimizer *minimizer = CreateDoubleWaveformMinimizer();
 
-  minimizer->SetMaxFunctionCalls(1000);
-  minimizer->SetMaxIterations(1000);
-  minimizer->SetTolerance(0.01);
-  minimizer->SetPrintLevel(-1);
+  // The Monte Carlo fits its simulated doubles through here as well; its
+  // example figures get its mc_ prefix so they do not replace the data's.
+  TString example_prefix = input_name.BeginsWith("mc_") ? "mc_" : "";
 
   for (Int_t i = 0; i < num_entries; i++) {
     features_tree->GetEntry(i);
 
-    if (i % 10000 == 0) { // More frequent updates
+    if (i % 10000 == 0) {
       std::cout << "Processing waveform " << i << "/" << num_entries
                 << std::endl;
     }
 
     Int_t nsamples = samples->GetSize();
     std::vector<Double_t> waveform(nsamples);
-    std::vector<Double_t> x_values(nsamples);
     for (Int_t j = 0; j < nsamples; j++) {
       waveform[j] = (Double_t)samples->At(j);
-      x_values[j] = j * 2.0;
     }
 
-    Double_t *waveform_ptr = waveform.data();
-    Int_t candidate_peak_pos = TMath::LocMax(nsamples, waveform_ptr);
-    Double_t candidate_peak_height = waveform[candidate_peak_pos];
+    DoubleWaveformFit fit =
+        FitDoubleWaveform(minimizer, fit_data, calibration_function, waveform,
+                          peak1_position, peak2_position);
 
-    Double_t initial_energy_148 =
-        calibration_function->Eval(candidate_peak_height);
-
-    Double_t initial_time_diff =
-        TMath::Abs(peak2_position - peak1_position) * 2.0;
-
-    Double_t second_peak_height = 0.0;
-    Int_t second_peak_sample = (Int_t)peak2_position;
-    if (second_peak_sample >= 0 && second_peak_sample < nsamples) {
-      second_peak_height = waveform[second_peak_sample];
-    }
-
-    Double_t initial_energy_32 = calibration_function->Eval(second_peak_height);
-
-    FitData fitData;
-    fitData.waveform = &waveform;
-    fitData.template_148_y = template_148_y;
-    fitData.template_32_y = template_32_y;
-    fitData.template_npoints = template_npoints;
-    fitData.nsamples = nsamples;
-    fitData.candidate_peak_pos = candidate_peak_pos;
-    fitData.template_148_peak_pos = template_148_peak_pos;
-    fitData.template_32_peak_pos = template_32_peak_pos;
-    fitData.calibration_slope = calibration_slope;
-    fitData.template_148_peak_height = template_148_peak_height;
-    fitData.template_32_peak_height = template_32_peak_height;
-
-    ROOT::Math::Functor functor(
-        [&fitData](const Double_t *params) {
-          return CalculateChi2(params, fitData);
-        },
-        3);
-
-    minimizer->SetFunction(functor);
-
-    minimizer->SetVariable(0, "energy_148", initial_energy_148, 1);
-    minimizer->SetVariableLimits(0, initial_energy_148 * 0.8,
-                                 initial_energy_148 * 1.2);
-
-    minimizer->SetVariable(1, "energy_32", initial_energy_32, 0.01);
-    minimizer->SetVariableLimits(1, 0, initial_energy_32 * 1.4);
-
-    Double_t time_step = 0.01;
-    minimizer->SetVariable(2, "time_diff", initial_time_diff, time_step);
-    minimizer->SetVariableLimits(2, initial_time_diff * 0.95,
-                                 initial_time_diff * 1.05);
-
-    Bool_t fit_success = minimizer->Minimize();
-
-    Double_t best_energy_148, best_energy_32, best_time_diff, best_chi2;
-
-    if (fit_success) {
-      const Double_t *fit_results = minimizer->X();
-      best_energy_148 = fit_results[0];
-      best_energy_32 = fit_results[1];
-      best_time_diff = fit_results[2];
-      best_chi2 = minimizer->MinValue();
-    }
-
-    peak1_light_output = best_energy_148;
-    peak2_light_output = best_energy_32;
-    time_difference = best_time_diff;
-    chi2 = best_chi2;
-
-    if (fit_success)
+    if (fit.success) {
+      peak1_light_output = fit.energy_148;
+      peak2_light_output = fit.energy_32;
+      time_difference = fit.time_diff;
+      chi2 = fit.chi2;
       output_tree->Fill();
-
-    if (i < plot_count) {
-      Double_t ph_148_best = best_energy_148 / calibration_slope;
-      Double_t scale_148_best = ph_148_best / template_148_peak_height;
-
-      Double_t ph_32_best = best_energy_32 / calibration_slope;
-      Double_t scale_32_best = ph_32_best / template_32_peak_height;
-
-      Int_t time_diff_samples_best = TMath::Nint(best_time_diff / 2.0);
-
-      std::vector<Double_t> best_template(nsamples, 0.0);
-      std::vector<Double_t> residuals(nsamples, 0.0);
-
-      for (Int_t j = 0; j < nsamples; j++) {
-        Int_t template_index = j - candidate_peak_pos + template_148_peak_pos;
-        if (template_index >= 0 && template_index < template_npoints) {
-          best_template[j] += template_148_y[template_index] * scale_148_best;
-        }
-      }
-
-      Int_t peak_32_pos_best = candidate_peak_pos + time_diff_samples_best;
-      for (Int_t j = 0; j < nsamples; j++) {
-        Int_t template_index = j - peak_32_pos_best + template_32_peak_pos;
-        if (template_index >= 0 && template_index < template_npoints) {
-          best_template[j] += template_32_y[template_index] * scale_32_best;
-        }
-      }
-
-      for (Int_t j = 0; j < nsamples; j++) {
-        residuals[j] = waveform[j] - best_template[j];
-      }
-
-      TGraph *original = new TGraph(nsamples, x_values.data(), waveform.data());
-      TGraph *fitted =
-          new TGraph(nsamples, x_values.data(), best_template.data());
-      TGraph *residual_graph =
-          new TGraph(nsamples, x_values.data(), residuals.data());
-
-      TCanvas *canvas = PlottingUtils::GetConfiguredCanvas();
-      canvas->Divide(1, 2);
-
-      canvas->cd(1);
-      PlottingUtils::ConfigureAndDrawGraph(original, kBlue + 1,
-                                           ";Time [ns];ADC");
-      fitted->SetLineColor(kRed);
-      fitted->SetLineWidth(2);
-      fitted->Draw("L SAME");
-
-      Double_t peak1_time = peak1_position * 2.0;
-      Double_t peak2_time = peak2_position * 2.0;
-
-      Double_t peak1_height = 0.0;
-      Double_t peak2_height = 0.0;
-      if (peak1_position >= 0 && peak1_position < nsamples) {
-        peak1_height = waveform[peak1_position];
-      }
-      if (peak2_position >= 0 && peak2_position < nsamples) {
-        peak2_height = waveform[peak2_position];
-      }
-
-      TMarker *marker_peak1 = new TMarker(peak1_time, peak1_height, 22);
-      marker_peak1->SetMarkerColor(kGreen + 2);
-      marker_peak1->SetMarkerSize(2);
-      marker_peak1->Draw();
-
-      TMarker *marker_peak2 = new TMarker(peak2_time, peak2_height, 22);
-      marker_peak2->SetMarkerColor(kGreen + 2);
-      marker_peak2->SetMarkerSize(2);
-      marker_peak2->Draw();
-
-      TLegend *leg1 = new TLegend(0.75, 0.50, 0.88, 0.88);
-      leg1->SetBorderSize(1);
-      leg1->SetFillColor(kWhite);
-      leg1->SetTextSize(0.04);
-      leg1->SetMargin(0.1);
-      leg1->SetTextFont(132);
-      leg1->AddEntry(original, "Original", "lp");
-      leg1->AddEntry(fitted, "Best Fit", "l");
-      leg1->AddEntry(marker_peak1, "TSpectrum Peak", "p");
-      leg1->AddEntry((TObject *)0, Form("E_{1} = %.1f keVee", best_energy_148),
-                     "");
-      leg1->AddEntry((TObject *)0, Form("E_{2} = %.1f keVee", best_energy_32),
-                     "");
-      leg1->AddEntry((TObject *)0,
-                     Form("#Deltat_{init} = %.0f ns", initial_time_diff), "");
-      leg1->AddEntry((TObject *)0,
-                     Form("#Deltat_{fit} = %.0f ns", best_time_diff), "");
-      leg1->AddEntry((TObject *)0, Form("#chi^{2} = %.0f", chi2), "");
-      leg1->Draw();
-
-      canvas->cd(2);
-      PlottingUtils::ConfigureAndDrawGraph(residual_graph, kGreen + 2,
-                                           ";Time [ns];Residual");
-
-      TLine *zero_line = new TLine(x_values[0], 0, x_values[nsamples - 1], 0);
-      zero_line->SetLineStyle(2);
-      zero_line->SetLineColor(kBlack);
-      zero_line->Draw();
-
-      PlottingUtils::SaveFigure(canvas, Form("double_waveform_fit_%d", i),
-                                "double_waveform_fits",
-                                PlotSaveOptions::kLINEAR);
-
-      delete canvas;
-      delete original;
-      delete fitted;
-      delete residual_graph;
-      delete marker_peak1;
-      delete marker_peak2;
     }
+
+    if (i < plot_count && fit.success)
+      DrawDoubleWaveformFit(
+          waveform, fit_data, fit,
+          Form("%sdouble_waveform_fit_%d", example_prefix.Data(), i),
+          "double_waveform_fits");
   }
 
   delete minimizer;
@@ -703,6 +830,67 @@ void FitDoubleWaveforms(const TString &input_name = "double_waveforms.root",
   output->cd();
   output_tree->Write();
   output->Close();
+}
+
+// Redraws the example fits of chosen double waveforms by refitting just those
+// waveforms with FitDoubleWaveforms()' own fit, without refitting the rest or
+// touching fitted_doubles.root. Prints each fit for comparison with the
+// stored one.
+void PlotDoubleWaveformExamples(
+    const std::vector<Int_t> &entries,
+    const TString &input_name = "double_waveforms.root") {
+  FitData fit_data;
+  TFile *calib_file = nullptr;
+  TFile *template_file = nullptr;
+  TF1 *calibration_function = nullptr;
+  if (!LoadFitInputs(fit_data, calib_file, calibration_function, template_file))
+    return;
+
+  TString input_filepath = "root_files/" + input_name;
+  TFile *input = new TFile(input_filepath, "READ");
+  TTree *features_tree = static_cast<TTree *>(input->Get("features"));
+
+  TArrayF *samples = nullptr;
+  Int_t peak1_position, peak2_position;
+  features_tree->SetBranchAddress("Samples", &samples);
+  features_tree->SetBranchAddress("peak1_position", &peak1_position);
+  features_tree->SetBranchAddress("peak2_position", &peak2_position);
+  Long64_t num_entries = features_tree->GetEntries();
+
+  ROOT::Math::Minimizer *minimizer = CreateDoubleWaveformMinimizer();
+
+  for (size_t k = 0; k < entries.size(); k++) {
+    Int_t i = entries[k];
+    if (i < 0 || i >= num_entries)
+      continue;
+    features_tree->GetEntry(i);
+
+    Int_t nsamples = samples->GetSize();
+    std::vector<Double_t> waveform(nsamples);
+    for (Int_t j = 0; j < nsamples; j++) {
+      waveform[j] = (Double_t)samples->At(j);
+    }
+
+    DoubleWaveformFit fit =
+        FitDoubleWaveform(minimizer, fit_data, calibration_function, waveform,
+                          peak1_position, peak2_position);
+    if (!fit.success) {
+      std::cout << "example " << i << ": fit failed" << std::endl;
+      continue;
+    }
+    std::cout << "example " << i << ": " << std::setprecision(7)
+              << (Float_t)fit.energy_148 << " " << (Float_t)fit.energy_32 << " "
+              << (Float_t)fit.time_diff << " " << (Float_t)fit.chi2
+              << std::endl;
+    DrawDoubleWaveformFit(waveform, fit_data, fit,
+                          Form("double_waveform_fit_%d", i),
+                          "double_waveform_fits");
+  }
+
+  delete minimizer;
+  input->Close();
+  template_file->Close();
+  calib_file->Close();
 }
 
 void PlotDoublePeaks(const TString &fitted_name = "fitted_doubles.root",
@@ -892,46 +1080,76 @@ FitAndExtractHalfLife(const TString &fitted_name = "fitted_doubles.root",
   std::cout << "Half-life: " << result.value << " +/- " << result.error
             << " ns   (cut " << cut_sigma << " sigma)" << std::endl;
 
+  // The cut drawn as what it is: an ellipse cut_sigma fitted widths from the
+  // cluster centre on each axis. The histogram drawn is a copy without the
+  // fitted Gaussian, which ROOT would otherwise paint over the cluster.
+  TH2F *shown_2d =
+      static_cast<TH2F *>(LO1vsLO2->Clone(PlottingUtils::GetRandomName()));
+  shown_2d->SetDirectory(nullptr);
+  shown_2d->GetListOfFunctions()->Clear();
   TCanvas *canvas_2d = PlottingUtils::GetConfiguredCanvas();
-  PlottingUtils::ConfigureAndDraw2DHistogram(LO1vsLO2, canvas_2d);
-  cut.gaussian2d->Draw("CONT3 SAME");
+  PlottingUtils::ConfigureAndDraw2DHistogram(shown_2d, canvas_2d);
+  TEllipse *cut_ellipse = new TEllipse(
+      cut.mean_x, cut.mean_y, cut_sigma * cut.sigma_x, cut_sigma * cut.sigma_y);
+  cut_ellipse->SetFillStyle(0);
+  cut_ellipse->SetLineColor(kBlack);
+  cut_ellipse->SetLineWidth(PlottingUtils::GetLineWidth());
+  cut_ellipse->Draw();
+  std::vector<TString> cut_labels;
+  cut_labels.push_back(Form("Fiducial cut, %.1f#sigma", cut_sigma));
+  TLegend *cut_legend = AddCornerLegend(canvas_2d, cut_labels, kTRUE);
+  cut_legend->AddEntry(cut_ellipse, cut_labels[0], "l");
   PlottingUtils::SaveFigure(canvas_2d, plot_prefix + "fitted_2d_gaussian", "",
                             PlotSaveOptions::kLINEAR);
 
+  // The fit is drawn over its own range only: below it the waveform fit
+  // reshapes the distribution and above it the acceptance falls, so the curve
+  // carried on there would sit off the data for reasons that are not decay.
+  TH1F *shown_hist = static_cast<TH1F *>(
+      time_diff_hist->Clone(PlottingUtils::GetRandomName()));
+  shown_hist->SetDirectory(nullptr);
+  shown_hist->GetListOfFunctions()->Clear();
+  PlottingUtils::ConfigureHistogram(shown_hist, kBlack);
+  shown_hist->SetMarkerStyle(20);
+  shown_hist->SetMarkerSize(0.9);
+  Double_t data_max = shown_hist->GetMaximum();
+
+  TF1 *fit_curve =
+      static_cast<TF1 *>(exponential->Clone(PlottingUtils::GetRandomName()));
+  fit_curve->SetRange(FIT_LOWER_NS, FIT_UPPER_NS);
+  fit_curve->SetNpx(400);
+  fit_curve->SetLineColor(kRed + 1);
+  fit_curve->SetLineStyle(1);
+  fit_curve->SetLineWidth(PlottingUtils::GetLineWidth());
+
   TCanvas *canvas_time = PlottingUtils::GetConfiguredCanvas();
-  PlottingUtils::ConfigureHistogram(time_diff_hist, kBlue + 1);
-  time_diff_hist->SetMarkerSize(2);
-  time_diff_hist->Draw("E SAME");
-  TMarker *marker_lower =
-      new TMarker(FIT_LOWER_NS, exponential->Eval(FIT_LOWER_NS), 21);
-  marker_lower->SetMarkerColor(kRed);
-  marker_lower->SetMarkerSize(1);
-  marker_lower->Draw();
+  shown_hist->SetMinimum(0);
+  shown_hist->SetMaximum(1.4 * data_max);
+  shown_hist->Draw("E");
+  fit_curve->Draw("SAME");
 
-  Float_t marker_upper_y =
-      exponential->Eval(FIT_UPPER_NS) > time_diff_hist->GetMinimum()
-          ? exponential->Eval(FIT_UPPER_NS)
-          : time_diff_hist->GetMinimum();
-  TMarker *marker_upper = new TMarker(FIT_UPPER_NS, marker_upper_y, 21);
-  marker_upper->SetMarkerColor(kRed);
-  marker_upper->SetMarkerSize(1);
-  marker_upper->Draw();
+  std::vector<TString> time_labels;
+  time_labels.push_back(Form("Data, %.1f#sigma cut", cut_sigma));
+  time_labels.push_back(
+      Form("Exponential fit, %d#minus%d ns", FIT_LOWER_NS, FIT_UPPER_NS));
+  TLegend *time_legend = AddCornerLegend(canvas_time, time_labels, kFALSE);
+  time_legend->AddEntry(shown_hist, time_labels[0], "lep");
+  time_legend->AddEntry(fit_curve, time_labels[1], "l");
+  PlottingUtils::AddText(
+      Form("t_{1/2} = %.2f #pm %.2f ns", result.value, result.error),
+      1.0 - canvas_time->GetRightMargin() - 0.02,
+      CornerLegendBottom(canvas_time, (Int_t)time_labels.size()) - 0.03);
+
+  // The log variant needs a positive minimum, which the linear one should
+  // not have, so the two are saved separately.
+  PlottingUtils::SaveFigure(canvas_time, plot_prefix + "time_difference_fit",
+                            "", PlotSaveOptions::kLINEAR);
+  shown_hist->SetMinimum(0.5);
+  shown_hist->SetMaximum(20.0 * data_max);
+  PlottingUtils::SaveFigure(canvas_time, plot_prefix + "time_difference_fit",
+                            "", PlotSaveOptions::kLOG);
+
   exponential->SetRange(TIME_LOWER_NS, TIME_UPPER_NS);
-  exponential->Draw("SAME");
-
-  TLegend *leg = new TLegend(0.6, 0.75, 0.88, 0.88);
-  leg->SetBorderSize(1);
-  leg->SetFillColor(kWhite);
-  leg->SetTextSize(0.05);
-  leg->SetTextFont(132);
-  leg->AddEntry((TObject *)0,
-                Form("t_{1/2} = %.1f #pm %.1f ns", result.value, result.error),
-                "");
-  leg->AddEntry(marker_upper, "Fit region");
-  leg->SetMargin(0.1);
-  leg->Draw();
-
-  PlottingUtils::SaveFigure(canvas_time, plot_prefix + "time_difference_fit");
 
   TString output_filepath = "root_files/" + results_name;
   TFile *output = new TFile(output_filepath, "RECREATE");
@@ -943,6 +1161,9 @@ FitAndExtractHalfLife(const TString &fitted_name = "fitted_doubles.root",
 
   delete canvas_2d;
   delete canvas_time;
+  delete shown_hist;
+  delete shown_2d;
+  delete fit_curve;
   delete time_diff_hist;
   delete cut.gaussian2d;
   delete exponential;
@@ -1025,11 +1246,40 @@ HalfLifeResult ScanCutWidth(const TString &fitted_name = "fitted_doubles.root",
   TCanvas *canvas = PlottingUtils::GetConfiguredCanvas();
   PlottingUtils::ConfigureGraph(graph, kBlue + 1,
                                 "; Cut radius [#sigma]; t_{1/2} [ns]");
+  Double_t y_lo = values[0] - errors[0];
+  Double_t y_hi = values[0] + errors[0];
+  for (Int_t i = 1; i < n; i++) {
+    y_lo = TMath::Min(y_lo, values[i] - errors[i]);
+    y_hi = TMath::Max(y_hi, values[i] + errors[i]);
+  }
+  Double_t y_span = y_hi - y_lo;
+  Double_t y_min = y_lo - 0.05 * y_span;
+  Double_t y_max = y_hi + 0.5 * y_span;
+  graph->SetMinimum(y_min);
+  graph->SetMaximum(y_max);
   graph->Draw("APE");
+
+  TLine *nominal_line =
+      new TLine(NOMINAL_CUT_SIGMA, y_min, NOMINAL_CUT_SIGMA, y_max);
+  nominal_line->SetLineColor(kGray + 2);
+  nominal_line->SetLineStyle(3);
+  nominal_line->SetLineWidth(PlottingUtils::GetLineWidth());
+  nominal_line->Draw();
   TLine *mean_line = new TLine(k_min, mean, k_max, mean);
-  mean_line->SetLineColor(kRed);
+  mean_line->SetLineColor(kRed + 1);
   mean_line->SetLineStyle(2);
+  mean_line->SetLineWidth(PlottingUtils::GetLineWidth());
   mean_line->Draw();
+
+  std::vector<TString> labels;
+  labels.push_back("Fit at each cut radius");
+  labels.push_back(Form("Weighted mean, %.2f ns", mean));
+  labels.push_back(Form("Nominal cut, %.0f#sigma", NOMINAL_CUT_SIGMA));
+  TLegend *legend = AddCornerLegend(canvas, labels, kFALSE);
+  legend->AddEntry(graph, labels[0], "lep");
+  legend->AddEntry(mean_line, labels[1], "l");
+  legend->AddEntry(nominal_line, labels[2], "l");
+
   PlottingUtils::SaveFigure(canvas, plot_prefix + "half_life_vs_cut_width", "",
                             PlotSaveOptions::kLINEAR);
 
@@ -1040,6 +1290,7 @@ HalfLifeResult ScanCutWidth(const TString &fitted_name = "fitted_doubles.root",
 
   delete canvas;
   delete mean_line;
+  delete nominal_line;
   delete graph;
   delete cut.gaussian2d;
   delete output;
@@ -1049,7 +1300,7 @@ HalfLifeResult ScanCutWidth(const TString &fitted_name = "fitted_doubles.root",
 }
 
 void HalfLife() {
-  InitUtils::SetROOTPreferences();
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF);
 
   Bool_t reprocess_initial = kTRUE;
   Bool_t reprocess_candidate = kTRUE;
@@ -1075,4 +1326,22 @@ void HalfLife() {
   FitAndExtractHalfLife("fitted_doubles.root", "half_life_results.root", "",
                         reprocess_halflife);
   ScanCutWidth("fitted_doubles.root", "cut_scan.root", "", reprocess_halflife);
+}
+
+// Redraws the half-life stage's figures from the stored double-waveform fits,
+// and the first 100 example fits by refitting just those waveforms, without
+// rerunning the earlier stages. Run with
+//   root -l -b -q -e '.L HalfLife.cpp+' -e 'RedrawHalfLifePlots()'
+void RedrawHalfLifePlots() {
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF);
+
+  PlotDoublePeaks("fitted_doubles.root", "", kTRUE);
+  FitAndExtractHalfLife("fitted_doubles.root", "half_life_results.root", "",
+                        kTRUE);
+  ScanCutWidth("fitted_doubles.root", "cut_scan.root", "", kTRUE);
+
+  std::vector<Int_t> example_entries;
+  for (Int_t i = 0; i < 100; i++)
+    example_entries.push_back(i);
+  PlotDoubleWaveformExamples(example_entries);
 }
