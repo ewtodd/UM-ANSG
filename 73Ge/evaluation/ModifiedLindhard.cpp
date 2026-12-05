@@ -58,6 +58,7 @@
 #include <TColor.h>
 #include <TGraph.h>
 #include <TGraphAsymmErrors.h>
+#include <TGraphErrors.h>
 #include <TH1D.h>
 #include <TLatex.h>
 #include <TLegend.h>
@@ -1441,21 +1442,16 @@ Bool_t ReadResult(const TString &path,
   return kTRUE;
 }
 
-} // namespace
-
-void ModifiedLindhard() {
-  const TString project_root = Paths::ProjectRootOf(__FILE__);
-  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
-                                project_root + "/plots/evaluation",
-                                project_root + "/root_files");
+// The quenching factor measurements, with the capture-line points built on the
+// recommended gamma-ray energy and the capture recoil energy.
+Bool_t LoadYieldData(const TString &project_root, YieldData &data,
+                     GammaReference &gamma) {
   std::map<std::string, Double_t> recommended, recoil;
   if (!ReadResult(project_root + "/results/recommended_value.result",
                   recommended) ||
       !ReadResult(project_root + "/results/recoil_energy.result", recoil))
-    return;
+    return kFALSE;
 
-  YieldData data;
-  GammaReference gamma;
   gamma.energy_kev = recommended["mean"];
   gamma.error_kev = recommended["mean_err"];
   gamma.jk_shift_kev = recommended["jk_shift"];
@@ -1486,8 +1482,11 @@ void ModifiedLindhard() {
   AddCaptureLine(data, "Kavner 2024 capture", kHPGe,
                  KAVNER2024_GAMMA_PLUS_RECOIL_KEV,
                  KAVNER2024_GAMMA_PLUS_RECOIL_ERR_KEV, kFALSE, gamma);
-  PrintPoints(data);
+  return kTRUE;
+}
 
+// The datasets the fits use; Sattler 1966 is loaded but not fit.
+std::vector<TString> NominalDatasets() {
   std::vector<TString> nominal;
   nominal.push_back("Chasman 1965");
   nominal.push_back("Chasman 1967");
@@ -1500,6 +1499,137 @@ void ModifiedLindhard() {
   nominal.push_back("Collar 2021 capture");
   nominal.push_back("Bonhomme 2022");
   nominal.push_back("Kavner 2024 capture");
+  return nominal;
+}
+
+// The roll-off factor 1 - exp(-E_nr / E_0) of the excess-ionization model, for
+// a few E_0, with the recoil energy of every fitted point marked above the
+// curves. The factor departs from 1 only below a few E_0, where the only
+// measurements are the capture-line points.
+const Int_t N_ROLL_OFF_FACTOR_E0 = 4;
+const Double_t ROLL_OFF_FACTOR_E0_EV[N_ROLL_OFF_FACTOR_E0] = {50.0, 100.0,
+                                                              250.0, 500.0};
+
+void DrawRollOffFactorFigure(const YieldData &data,
+                             const std::vector<TString> &datasets,
+                             const TString &output_name) {
+  FitConfig all;
+  all.datasets = datasets;
+  all.hpge_only = kFALSE;
+  all.correlated = kTRUE;
+
+  Double_t max_recoil_kev = 0;
+  for (size_t i = 0; i < data.points.size(); i++)
+    if (Selected(data.points[i], all))
+      max_recoil_kev = TMath::Max(max_recoil_kev, data.points[i].recoil_kev);
+  const Double_t x_lo_kev = 0.01;
+  const Double_t x_hi_kev = 2.0 * max_recoil_kev;
+  const Double_t tick_lo = 1.06;
+  const Double_t tick_hi = 1.14;
+
+  TCanvas *canvas = PlottingUtils::GetConfiguredCanvas(kFALSE);
+  canvas->SetLogx();
+  TH1D *frame = new TH1D("roll_off_factor_frame", "", 100, x_lo_kev, x_hi_kev);
+  PlottingUtils::ConfigureHistogram(
+      frame, kBlack,
+      ";Nuclear recoil energy [keV];1 #minus e^{#minus E_{nr}/E_{0}}");
+  frame->SetMinimum(0.0);
+  frame->SetMaximum(1.3);
+  frame->Draw("AXIS");
+
+  std::vector<Int_t> colors = PlottingUtils::GetDefaultColors();
+  std::vector<TGraph *> curves;
+  const Int_t n_samples = 400;
+  for (Int_t c = 0; c < N_ROLL_OFF_FACTOR_E0; c++) {
+    TGraph *curve = new TGraph(n_samples);
+    for (Int_t i = 0; i < n_samples; i++) {
+      Double_t recoil_kev =
+          x_lo_kev *
+          TMath::Power(x_hi_kev / x_lo_kev, (Double_t)i / (n_samples - 1));
+      Double_t e0_kev = ROLL_OFF_FACTOR_E0_EV[c] / 1000.0;
+      curve->SetPoint(i, recoil_kev, 1.0 - TMath::Exp(-recoil_kev / e0_kev));
+    }
+    // Offset by one so no curve shares the capture-line red.
+    PlottingUtils::ConfigureGraph(curve, colors[(c + 1) % colors.size()]);
+    curve->Draw("L SAME");
+    curves.push_back(curve);
+  }
+
+  // The ticks are two graphs of vertical bars (capture line, everything else),
+  // labelled in place rather than in the legend.
+  TGraphErrors *other_ticks = new TGraphErrors();
+  TGraphErrors *capture_ticks = new TGraphErrors();
+  const Double_t tick_mid = 0.5 * (tick_lo + tick_hi);
+  const Double_t tick_half = 0.5 * (tick_hi - tick_lo);
+  Double_t capture_kev = 0;
+  Double_t other_lo_kev = x_hi_kev;
+  Double_t other_hi_kev = 0;
+  for (size_t i = 0; i < data.points.size(); i++) {
+    const YieldPoint &point = data.points[i];
+    if (!Selected(point, all))
+      continue;
+    TGraphErrors *ticks = point.capture_line ? capture_ticks : other_ticks;
+    Int_t n = ticks->GetN();
+    ticks->SetPoint(n, point.recoil_kev, tick_mid);
+    ticks->SetPointError(n, 0.0, tick_half);
+    if (point.capture_line) {
+      capture_kev = point.recoil_kev;
+    } else {
+      other_lo_kev = TMath::Min(other_lo_kev, point.recoil_kev);
+      other_hi_kev = TMath::Max(other_hi_kev, point.recoil_kev);
+    }
+  }
+  TGraphErrors *tick_graphs[2] = {other_ticks, capture_ticks};
+  const Int_t tick_colors[2] = {kGray + 2, kRed + 1};
+  for (Int_t t = 0; t < 2; t++) {
+    tick_graphs[t]->SetLineColor(tick_colors[t]);
+    tick_graphs[t]->SetLineWidth(PlottingUtils::GetLineWidth());
+    tick_graphs[t]->SetMarkerSize(0);
+    tick_graphs[t]->Draw("PZ SAME");
+  }
+  TLatex *capture_label =
+      new TLatex(0.85 * capture_kev, tick_mid, "Capture line");
+  TLatex *other_label = new TLatex(TMath::Sqrt(other_lo_kev * other_hi_kev),
+                                   tick_hi + 0.02, "Other fitted measurements");
+  capture_label->SetTextAlign(32);
+  other_label->SetTextAlign(21);
+  TLatex *tick_labels[2] = {other_label, capture_label};
+  for (Int_t t = 0; t < 2; t++) {
+    tick_labels[t]->SetTextFont(43);
+    tick_labels[t]->SetTextSize(30);
+    tick_labels[t]->SetTextColor(tick_colors[t]);
+    tick_labels[t]->Draw();
+  }
+
+  PlottingUtils::ScaleFigure(canvas);
+  // After ScaleFigure(), which widens the margins but leaves a legend where it
+  // is: bottom right inside the final frame, where every curve is near 1.
+  const Double_t legend_right = 1.0 - canvas->GetRightMargin() - 0.04;
+  const Double_t legend_bottom = canvas->GetBottomMargin() + 0.06;
+  TLegend *legend = PlottingUtils::AddLegend(
+      legend_right - 0.36, legend_right, legend_bottom, legend_bottom + 0.28);
+  for (Int_t c = 0; c < N_ROLL_OFF_FACTOR_E0; c++)
+    legend->AddEntry(curves[c],
+                     Form("E_{0} = %.0f eV", ROLL_OFF_FACTOR_E0_EV[c]), "l");
+  legend->Draw();
+  PlottingUtils::SaveFigure(canvas, output_name, "", PlotSaveOptions::kLINEAR);
+  delete canvas;
+}
+
+} // namespace
+
+void ModifiedLindhard() {
+  const TString project_root = Paths::ProjectRootOf(__FILE__);
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
+                                project_root + "/plots/evaluation",
+                                project_root + "/root_files");
+  YieldData data;
+  GammaReference gamma;
+  if (!LoadYieldData(project_root, data, gamma))
+    return;
+  PrintPoints(data);
+
+  std::vector<TString> nominal = NominalDatasets();
 
   std::vector<FitConfig> configs;
   FitConfig config;
@@ -1639,4 +1769,17 @@ void ModifiedLindhard() {
                  "ge_yield_fit_table.tex",
              table_sets);
   DrawRollOffFigure(roll_off_scans, "ge_roll_off");
+}
+
+// The roll-off factor figure alone, without rerunning the fits.
+void RollOffFactor() {
+  const TString project_root = Paths::ProjectRootOf(__FILE__);
+  InitUtils::SetROOTPreferences(PlotSaveFormat::kPNGAndPDF,
+                                project_root + "/plots/evaluation",
+                                project_root + "/root_files");
+  YieldData data;
+  GammaReference gamma;
+  if (!LoadYieldData(project_root, data, gamma))
+    return;
+  DrawRollOffFactorFigure(data, NominalDatasets(), "ge_roll_off_factor");
 }
